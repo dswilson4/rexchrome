@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <Cocoa/Cocoa.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -19,11 +20,15 @@
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
 #include "include/cef_devtools_message_observer.h"
+#include "include/cef_dialog_handler.h"
 #include "include/cef_display_handler.h"
+#include "include/cef_download_handler.h"
 #include "include/cef_focus_handler.h"
+#include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_parser.h"
+#include "include/cef_request_handler.h"
 #include "include/cef_version.h"
 #include "include/wrapper/cef_helpers.h"
 #include "include/wrapper/cef_library_loader.h"
@@ -61,7 +66,7 @@
 @end
 
 // ---------------------------------------------------------------------------
-// Internal CEF runtime & per-pane browser state
+// Internal CEF runtime, external message pump, and per-pane browser state
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -73,7 +78,7 @@ struct PendingCDP {
 
 struct PendingBrowserSpec {
   int64_t handle = 0;
-  void* parent_nsview = nullptr;  // Retained via CFBridgingRetain until created
+  void* parent_nsview = nullptr;  // Retained via __bridge_retained until spawned
   int width = 400;
   int height = 300;
   std::string initial_url;
@@ -100,7 +105,12 @@ struct RuntimeState {
   std::unique_ptr<CefScopedLibraryLoader> library_loader;
   bool initialized = false;
   bool context_initialized = false;
+  bool external_pump = false;
   bool quitting = false;
+  bool pump_active = false;
+  bool pump_reentrant = false;
+  dispatch_source_t pump_timer = nil;
+  dispatch_source_t heartbeat_timer = nil;
   int remote_debugging_port = 0;
   CefBridgeReadyCallback on_ready = nullptr;
   CefBridgeQuitRequestedCallback on_quit_requested = nullptr;
@@ -114,10 +124,123 @@ RuntimeState& state() {
   return s;
 }
 
+void stop_appkit_runloop() {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [NSApp stop:nil];
+    NSEvent* ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                     location:NSZeroPoint
+                                modifierFlags:0
+                                    timestamp:0
+                                 windowNumber:0
+                                      context:nil
+                                      subtype:0
+                                        data1:0
+                                        data2:0];
+    if (ev) {
+      [NSApp postEvent:ev atStart:YES];
+    }
+  });
+}
+
+void cancel_pump_timers() {
+  RuntimeState& st = state();
+  if (st.pump_timer) {
+    dispatch_source_cancel(st.pump_timer);
+    st.pump_timer = nil;
+  }
+  if (st.heartbeat_timer) {
+    dispatch_source_cancel(st.heartbeat_timer);
+    st.heartbeat_timer = nil;
+  }
+}
+
+void schedule_external_work(int64_t delay_ms);
+
+void do_external_work() {
+  RuntimeState& st = state();
+  if (!st.initialized || !st.external_pump) {
+    return;
+  }
+  if (st.pump_active) {
+    st.pump_reentrant = true;
+    return;
+  }
+  st.pump_active = true;
+  st.pump_reentrant = false;
+  CefDoMessageLoopWork();
+  st.pump_active = false;
+  if (st.pump_reentrant) {
+    st.pump_reentrant = false;
+    schedule_external_work(0);
+  }
+}
+
+void schedule_external_work(int64_t delay_ms) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    RuntimeState& st = state();
+    if (!st.initialized || !st.external_pump) {
+      return;
+    }
+    if (st.pump_timer) {
+      dispatch_source_cancel(st.pump_timer);
+      st.pump_timer = nil;
+    }
+    if (delay_ms <= 0) {
+      do_external_work();
+      return;
+    }
+    int64_t clamped = std::min<int64_t>(delay_ms, 33);
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(t,
+                              dispatch_time(DISPATCH_TIME_NOW, clamped * NSEC_PER_MSEC),
+                              DISPATCH_TIME_FOREVER,
+                              1 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{
+      if (state().pump_timer == t) {
+        dispatch_source_cancel(t);
+        state().pump_timer = nil;
+      }
+      do_external_work();
+    });
+    st.pump_timer = t;
+    dispatch_resume(t);
+  });
+}
+
+void start_heartbeat_timer() {
+  RuntimeState& st = state();
+  if (st.heartbeat_timer || !st.external_pump) {
+    return;
+  }
+  // Light 33ms safety pump per cef_app.h when CEF is active.
+  dispatch_source_t hb = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+  dispatch_source_set_timer(hb,
+                            dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC),
+                            33 * NSEC_PER_MSEC,
+                            5 * NSEC_PER_MSEC);
+  dispatch_source_set_event_handler(hb, ^{
+    do_external_work();
+  });
+  st.heartbeat_timer = hb;
+  dispatch_resume(hb);
+}
+
 void maybe_finish_quit() {
   RuntimeState& st = state();
-  if (st.quitting && st.panes.empty()) {
-    CefQuitMessageLoop();
+  if (!st.quitting) {
+    return;
+  }
+  if (!st.initialized) {
+    stop_appkit_runloop();
+    return;
+  }
+  if (st.panes.empty()) {
+    if (st.external_pump) {
+      cancel_pump_timers();
+      stop_appkit_runloop();
+    } else {
+      CefQuitMessageLoop();
+    }
   }
 }
 
@@ -142,6 +265,35 @@ void sync_browser_view_frame(PaneRecord* rec, int width, int height) {
   if (!NSEqualRects(child.frame, frame)) {
     [child setFrame:frame];
   }
+}
+
+NSWindow* host_window_for_pane(int64_t handle) {
+  auto it = state().panes.find(handle);
+  if (it == state().panes.end()) {
+    return nil;
+  }
+  NSView* parent = it->second->parent_view;
+  return parent ? parent.window : nil;
+}
+
+NSString* unique_download_path(NSString* suggestedName) {
+  NSFileManager* fm = [NSFileManager defaultManager];
+  NSString* downloads = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+  [fm createDirectoryAtPath:downloads withIntermediateDirectories:YES attributes:nil error:nil];
+  NSString* cleanName = (suggestedName && suggestedName.length > 0)
+                            ? [suggestedName lastPathComponent]
+                            : @"download";
+  NSString* base = [cleanName stringByDeletingPathExtension];
+  NSString* ext = [cleanName pathExtension];
+  NSString* candidate = [downloads stringByAppendingPathComponent:cleanName];
+  int suffix = 1;
+  while ([fm fileExistsAtPath:candidate]) {
+    NSString* alt = ext.length > 0
+                        ? [NSString stringWithFormat:@"%@ (%d).%@", base, suffix++, ext]
+                        : [NSString stringWithFormat:@"%@ (%d)", base, suffix++];
+    candidate = [downloads stringByAppendingPathComponent:alt];
+  }
+  return candidate;
 }
 
 class PaneDevToolsObserver final : public CefDevToolsMessageObserver {
@@ -199,7 +351,11 @@ class PaneClient final : public CefClient,
                          public CefLifeSpanHandler,
                          public CefLoadHandler,
                          public CefDisplayHandler,
-                         public CefFocusHandler {
+                         public CefFocusHandler,
+                         public CefJSDialogHandler,
+                         public CefDialogHandler,
+                         public CefDownloadHandler,
+                         public CefRequestHandler {
  public:
   explicit PaneClient(int64_t handle) : handle_(handle) {}
 
@@ -207,8 +363,14 @@ class PaneClient final : public CefClient,
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
+  CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+  CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
+  CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
 
+  // -------------------------------------------------------------------------
   // CefLifeSpanHandler
+  // -------------------------------------------------------------------------
   bool OnBeforePopup(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame> frame,
                      int popup_id,
@@ -235,8 +397,6 @@ class PaneClient final : public CefClient,
     (void)no_javascript_access;
     CEF_REQUIRE_UI_THREAD();
 
-    // Let explicit popup windows (e.g. OAuth sign-in) open natively; route new-tab
-    // navigations (Cmd-click / target=_blank) to Rex pane or same pane.
     if (target_disposition == CEF_WOD_NEW_POPUP) {
       return false;
     }
@@ -264,12 +424,10 @@ class PaneClient final : public CefClient,
     CEF_REQUIRE_UI_THREAD();
     auto it = state().panes.find(handle_);
     if (it == state().panes.end()) {
-      // Popup browsers share this client if not overridden; ignore popups here.
       return;
     }
     PaneRecord* rec = it->second.get();
     if (rec->browser) {
-      // Secondary popup browser created by this client — do not overwrite main pane browser.
       return;
     }
     rec->browser = browser;
@@ -303,10 +461,6 @@ class PaneClient final : public CefClient,
         !it->second->browser->IsSame(browser)) {
       return false;
     }
-    // For Alloy browsers embedded as a child NSView inside a borderless OverlayWindow,
-    // returning false sends performClose: to the parent NSWindow, which no-ops on a
-    // borderless window without NSWindowStyleMaskClosable. Instead, detach the child
-    // view so Chromium tears down the browser cleanly without depending on performClose:.
     CefWindowHandle wh = browser->GetHost()->GetWindowHandle();
     if (wh) {
       NSView* child = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(wh);
@@ -325,7 +479,6 @@ class PaneClient final : public CefClient,
     std::unique_ptr<PaneRecord> rec = std::move(it->second);
     state().panes.erase(it);
 
-    // Fail any in-flight CDP callbacks cleanly.
     for (auto& kv : rec->cdp_pending) {
       if (kv.second.callback) {
         kv.second.callback(false, "{\"message\":\"browser closed\"}", kv.second.ctx);
@@ -341,7 +494,9 @@ class PaneClient final : public CefClient,
     maybe_finish_quit();
   }
 
+  // -------------------------------------------------------------------------
   // CefLoadHandler
+  // -------------------------------------------------------------------------
   void OnLoadingStateChange(CefRefPtr<CefBrowser> browser,
                             bool isLoading,
                             bool canGoBack,
@@ -398,7 +553,9 @@ class PaneClient final : public CefClient,
     }
   }
 
+  // -------------------------------------------------------------------------
   // CefDisplayHandler
+  // -------------------------------------------------------------------------
   void OnAddressChange(CefRefPtr<CefBrowser> browser,
                        CefRefPtr<CefFrame> frame,
                        const CefString& url) override {
@@ -433,7 +590,9 @@ class PaneClient final : public CefClient,
     }
   }
 
+  // -------------------------------------------------------------------------
   // CefFocusHandler
+  // -------------------------------------------------------------------------
   void OnGotFocus(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
     auto it = state().panes.find(handle_);
@@ -444,6 +603,192 @@ class PaneClient final : public CefClient,
     PaneRecord* rec = it->second.get();
     if (rec->callbacks.on_got_focus) {
       rec->callbacks.on_got_focus(handle_, rec->ctx);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // CefJSDialogHandler (native NSAlert sheets for alert / confirm / prompt)
+  // -------------------------------------------------------------------------
+  bool OnJSDialog(CefRefPtr<CefBrowser> browser,
+                  const CefString& origin_url,
+                  JSDialogType dialog_type,
+                  const CefString& message_text,
+                  const CefString& default_prompt_text,
+                  CefRefPtr<CefJSDialogCallback> callback,
+                  bool& suppress_message) override {
+    (void)browser;
+    (void)origin_url;
+    CEF_REQUIRE_UI_THREAD();
+    NSWindow* win = host_window_for_pane(handle_);
+    if (!win || !win.isVisible) {
+      suppress_message = true;
+      return false;
+    }
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithUTF8String:message_text.ToString().c_str()];
+    [alert addButtonWithTitle:@"OK"];
+    NSTextField* input = nil;
+    if (dialog_type == JSDIALOGTYPE_CONFIRM || dialog_type == JSDIALOGTYPE_PROMPT) {
+      [alert addButtonWithTitle:@"Cancel"];
+    }
+    if (dialog_type == JSDIALOGTYPE_PROMPT) {
+      input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+      input.stringValue = [NSString stringWithUTF8String:default_prompt_text.ToString().c_str()];
+      alert.accessoryView = input;
+    }
+    CefRefPtr<CefJSDialogCallback> cb = callback;
+    [alert beginSheetModalForWindow:win
+                  completionHandler:^(NSModalResponse resp) {
+                    bool ok = (resp == NSAlertFirstButtonReturn);
+                    std::string val = input ? std::string(input.stringValue.UTF8String ?: "") : "";
+                    cb->Continue(ok, val);
+                  }];
+    return true;
+  }
+
+  bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser,
+                            const CefString& message_text,
+                            bool is_reload,
+                            CefRefPtr<CefJSDialogCallback> callback) override {
+    (void)browser;
+    (void)message_text;
+    (void)is_reload;
+    CEF_REQUIRE_UI_THREAD();
+    // Allow reload/close without blocking scripted panes.
+    callback->Continue(true, "");
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // CefDialogHandler (native NSOpenPanel / NSSavePanel for file uploads)
+  // -------------------------------------------------------------------------
+  bool OnFileDialog(CefRefPtr<CefBrowser> browser,
+                    FileDialogMode mode,
+                    const CefString& title,
+                    const CefString& default_file_path,
+                    const std::vector<CefString>& accept_filters,
+                    const std::vector<CefString>& accept_extensions,
+                    const std::vector<CefString>& accept_descriptions,
+                    CefRefPtr<CefFileDialogCallback> callback) override {
+    (void)browser;
+    (void)accept_filters;
+    (void)accept_extensions;
+    (void)accept_descriptions;
+    CEF_REQUIRE_UI_THREAD();
+    NSWindow* win = host_window_for_pane(handle_);
+    CefRefPtr<CefFileDialogCallback> cb = callback;
+
+    if (mode == FILE_DIALOG_SAVE) {
+      NSSavePanel* panel = [NSSavePanel savePanel];
+      if (!title.empty()) {
+        panel.title = [NSString stringWithUTF8String:title.ToString().c_str()];
+      }
+      if (!default_file_path.empty()) {
+        NSString* p = [NSString stringWithUTF8String:default_file_path.ToString().c_str()];
+        panel.nameFieldStringValue = [p lastPathComponent];
+      }
+      auto finish = ^(NSModalResponse resp) {
+        if (resp == NSModalResponseOK && panel.URL.path) {
+          std::vector<CefString> paths;
+          paths.push_back(panel.URL.path.UTF8String);
+          cb->Continue(paths);
+        } else {
+          cb->Cancel();
+        }
+      };
+      if (win && win.isVisible) {
+        [panel beginSheetModalForWindow:win completionHandler:finish];
+      } else {
+        [panel beginWithCompletionHandler:finish];
+      }
+      return true;
+    }
+
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    if (!title.empty()) {
+      panel.title = [NSString stringWithUTF8String:title.ToString().c_str()];
+    }
+    panel.allowsMultipleSelection = (mode == FILE_DIALOG_OPEN_MULTIPLE);
+    panel.canChooseDirectories = (mode == FILE_DIALOG_OPEN_FOLDER);
+    panel.canChooseFiles = (mode != FILE_DIALOG_OPEN_FOLDER);
+    auto finish = ^(NSModalResponse resp) {
+      if (resp == NSModalResponseOK) {
+        std::vector<CefString> paths;
+        for (NSURL* u in panel.URLs) {
+          if (u.path) {
+            paths.push_back(u.path.UTF8String);
+          }
+        }
+        cb->Continue(paths);
+      } else {
+        cb->Cancel();
+      }
+    };
+    if (win && win.isVisible) {
+      [panel beginSheetModalForWindow:win completionHandler:finish];
+    } else {
+      [panel beginWithCompletionHandler:finish];
+    }
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // CefDownloadHandler (auto-save to ~/Downloads)
+  // -------------------------------------------------------------------------
+  bool OnBeforeDownload(CefRefPtr<CefBrowser> browser,
+                        CefRefPtr<CefDownloadItem> download_item,
+                        const CefString& suggested_name,
+                        CefRefPtr<CefBeforeDownloadCallback> callback) override {
+    (void)browser;
+    (void)download_item;
+    CEF_REQUIRE_UI_THREAD();
+    NSString* suggested = [NSString stringWithUTF8String:suggested_name.ToString().c_str()];
+    NSString* dest = unique_download_path(suggested);
+    callback->Continue(dest.UTF8String, false);
+    auto it = state().panes.find(handle_);
+    if (it != state().panes.end() && it->second->callbacks.on_download) {
+      it->second->callbacks.on_download(handle_, dest.UTF8String, false, it->second->ctx);
+    }
+    return true;
+  }
+
+  void OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
+                         CefRefPtr<CefDownloadItem> download_item,
+                         CefRefPtr<CefDownloadItemCallback> callback) override {
+    (void)browser;
+    (void)callback;
+    CEF_REQUIRE_UI_THREAD();
+    if (!download_item || !download_item->IsComplete()) {
+      return;
+    }
+    auto it = state().panes.find(handle_);
+    if (it != state().panes.end() && it->second->callbacks.on_download) {
+      std::string p = download_item->GetFullPath().ToString();
+      it->second->callbacks.on_download(handle_, p.c_str(), true, it->second->ctx);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // CefRequestHandler (renderer crash notification)
+  // -------------------------------------------------------------------------
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
+                                 TerminationStatus status,
+                                 int error_code,
+                                 const CefString& error_string) override {
+    (void)error_code;
+    CEF_REQUIRE_UI_THREAD();
+    auto it = state().panes.find(handle_);
+    if (it == state().panes.end() || !it->second->browser ||
+        !it->second->browser->IsSame(browser)) {
+      return;
+    }
+    PaneRecord* rec = it->second.get();
+    if (rec->callbacks.on_render_crash) {
+      std::string reason = error_string.ToString();
+      if (reason.empty()) {
+        reason = "renderer process terminated";
+      }
+      rec->callbacks.on_render_crash(handle_, static_cast<int>(status), reason.c_str(), rec->ctx);
     }
   }
 
@@ -489,14 +834,17 @@ class RexChromeCefApp final : public CefApp, public CefBrowserProcessHandler {
     if (!process_type.empty()) {
       return;
     }
-    // Never prompt macOS Keychain for mock/local encryption during automated PoC unless needed;
-    // keep Chromium's standard web security, site isolation, and process sandbox intact.
     if (state().remote_debugging_port > 0) {
       command_line->AppendSwitchWithValue("remote-debugging-address", "127.0.0.1");
     }
-    // Keep background renderer frames responsive for off-screen CDP automation & dashboards.
     command_line->AppendSwitch("disable-renderer-backgrounding");
     command_line->AppendSwitch("disable-background-timer-throttling");
+  }
+
+  void OnScheduleMessagePumpWork(int64_t delay_ms) override {
+    if (state().external_pump) {
+      schedule_external_work(delay_ms);
+    }
   }
 
   void OnContextInitialized() override {
@@ -528,10 +876,15 @@ void cef_bridge_prepare_application(void) {
   [RexChromeApplication sharedApplication];
 }
 
+void cef_bridge_set_quit_callback(CefBridgeQuitRequestedCallback on_quit_requested) {
+  state().on_quit_requested = on_quit_requested;
+}
+
 int cef_bridge_init(int argc,
                     char* const* argv,
                     const char* root_cache_path,
                     int remote_debugging_port,
+                    bool external_pump,
                     CefBridgeReadyCallback on_ready,
                     CefBridgeQuitRequestedCallback on_quit_requested) {
   RuntimeState& st = state();
@@ -547,13 +900,17 @@ int cef_bridge_init(int argc,
   }
 
   st.remote_debugging_port = remote_debugging_port;
+  st.external_pump = external_pump;
   st.on_ready = on_ready;
-  st.on_quit_requested = on_quit_requested;
+  if (on_quit_requested) {
+    st.on_quit_requested = on_quit_requested;
+  }
 
   CefMainArgs main_args(argc, const_cast<char**>(argv));
   CefSettings settings;
   settings.no_sandbox = 0;  // Keep Chromium sandbox enabled.
   settings.windowless_rendering_enabled = 0;
+  settings.external_message_pump = external_pump ? 1 : 0;
   settings.log_severity = LOGSEVERITY_WARNING;
 
   if (root_cache_path && root_cache_path[0] != '\0') {
@@ -573,7 +930,15 @@ int cef_bridge_init(int argc,
   }
 
   st.initialized = true;
+  if (external_pump) {
+    start_heartbeat_timer();
+    schedule_external_work(0);
+  }
   return 1;
+}
+
+int cef_bridge_is_initialized(void) {
+  return state().initialized ? 1 : 0;
 }
 
 void cef_bridge_run_message_loop(void) {
@@ -591,7 +956,6 @@ void cef_bridge_request_quit(void) {
     st.on_quit_requested();
   }
 
-  // Drain any queued creations.
   while (!st.pending_creations.empty()) {
     PendingBrowserSpec spec = std::move(st.pending_creations.front());
     st.pending_creations.pop_front();
@@ -600,7 +964,6 @@ void cef_bridge_request_quit(void) {
     }
   }
 
-  // Snapshot handles because CloseBrowser may trigger synchronous removal.
   std::vector<int64_t> handles;
   handles.reserve(st.panes.size());
   for (auto& kv : st.panes) {
@@ -611,6 +974,15 @@ void cef_bridge_request_quit(void) {
   }
 
   maybe_finish_quit();
+
+  // Safety deadline in external_pump mode so app never hangs if a browser stalls closing.
+  if (st.initialized && st.external_pump && !st.panes.empty()) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+                     cancel_pump_timers();
+                     stop_appkit_runloop();
+                   });
+  }
 }
 
 void cef_bridge_shutdown(void) {
@@ -618,6 +990,7 @@ void cef_bridge_shutdown(void) {
   if (!st.initialized) {
     return;
   }
+  cancel_pump_timers();
   CefShutdown();
   st.initialized = false;
   st.context_initialized = false;
@@ -673,17 +1046,14 @@ void cef_bridge_close_browser(int64_t handle) {
   rec->closing = true;
   if (rec->browser) {
     rec->browser->GetHost()->CloseBrowser(true);
-  } else {
-    // Browser hasn't finished OnAfterCreated yet; remove if context not ready.
-    if (!state().context_initialized) {
-      auto cb = rec->callbacks.on_before_close;
-      void* ctx = rec->ctx;
-      state().panes.erase(it);
-      if (cb) {
-        cb(handle, ctx);
-      }
-      maybe_finish_quit();
+  } else if (!state().context_initialized) {
+    auto cb = rec->callbacks.on_before_close;
+    void* ctx = rec->ctx;
+    state().panes.erase(it);
+    if (cb) {
+      cb(handle, ctx);
     }
+    maybe_finish_quit();
   }
 }
 

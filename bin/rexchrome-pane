@@ -8,6 +8,7 @@ port="${REXCHROME_PORT:-$(jq -r '.port // 18803' "$cfg" 2>/dev/null || echo 1880
 id="${REX_BLOCK:?rexchrome-pane must run inside a Rex pane}"
 session="${REX_SESSION:?rexchrome-pane must run inside a Rex pane}"
 focus="${REXCHROME_FOCUS:-false}"
+engine="${REXCHROME_ENGINE:-chromium}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 command -v jq >/dev/null 2>&1 || { printf '  rexchrome needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
@@ -48,10 +49,10 @@ ensure_app() {
 
 register() {
   local out
-  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --argjson f "$focus" \
-    '{id:$id, session:$s, url:$u, focus:$f}')")"
+  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --arg e "$engine" --argjson f "$focus" \
+    '{id:$id, session:$s, url:$u, engine:$e, focus:$f}')")"
   if jq -e '.id' >/dev/null 2>&1 <<<"$out"; then
-    show "rexchrome (chromium) · ${url:-blank}"
+    show "rexchrome ($engine) · ${url:-blank}"
   else
     show "rexchrome · couldn't register: $(jq -r '.error // "no answer"' <<<"$out" 2>/dev/null)"
   fi
@@ -69,7 +70,7 @@ cleanup() { post /close "$(jq -nc --arg id "$id" '{id:$id}')" 1 >/dev/null; exit
 trap cleanup EXIT HUP INT TERM
 
 missing=0
-show "rexchrome (chromium) · ${url:-blank}"
+show "rexchrome ($engine) · ${url:-blank}"
 connect
 focus=false
 
@@ -78,7 +79,7 @@ while [ "$missing" -lt 30 ]; do
   info="$(post /info "$(jq -nc --arg id "$id" '{id:$id}')" 2)"
   if cur="$(jq -er '.url // empty' <<<"$info" 2>/dev/null)"; then
     url="$cur"; missing=0
-    show "rexchrome (chromium) · $url"
+    show "rexchrome ($engine) · $url"
   elif ! jq -e '.id' <<<"$info" >/dev/null 2>&1; then
     connect
   fi

@@ -14,11 +14,11 @@ Usage:
   rexchrome [command] [flags]
 
 Panes:
-  open        Open a Chromium browser pane in Rex
-  ls, list    List Chromium browser panes
-  focus       Give a browser pane the keyboard
-  close       Close a browser pane
-  devtools    Open Chrome DevTools for a pane
+  open        Open a browser pane (--engine chromium|webkit, --cdp-port PORT)
+  ls, list    List open panes
+  focus       Give a pane keyboard focus
+  close       Close a pane
+  devtools    Open DevTools for a pane
 
 Browse:
   nav         Go to a URL and wait for it to load
@@ -103,7 +103,7 @@ parse() {
 
 target() { jq -nc --arg id "$block" '{id:$id}'; }
 need() { [ "$1" -ge 2 ] || die "flag needs an argument: $2"; }
-pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [cef]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
+pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [\(if .engine == "webkit" then "wk" else "cef" end)]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
 print_info() { if [ "$json" = 1 ]; then jq .; else pane_line; fi; }
 
 cmd="${1:-help}"; shift || true
@@ -126,9 +126,10 @@ case "$cmd" in
     if [ -n "$app" ]; then check 1 app "$app"; else check 0 app "RexChrome.app not built. Run make build"; fi
     if [ -n "$app" ] && ensure_app >/dev/null 2>&1; then
       h="$(raw /health)"
-      check 1 running "RexChrome $(jq -r .version <<<"$h") ($(jq -r .cef_version <<<"$h")) on 127.0.0.1:$port, $(jq -r .panels <<<"$h") panes"
+      cef_init="$(jq -r .cef_initialized <<<"$h")"
+      check 1 running "RexChrome $(jq -r .version <<<"$h") (cef_initialized=$cef_init, $(jq -r .cef_version <<<"$h")) on 127.0.0.1:$port, $(jq -r .panels <<<"$h") panes"
       cdp_p="$(jq -r .cdp_port <<<"$h")"
-      check 1 cdp "in-process CDP ready; tcp_cdp=$([ "$cdp_p" -gt 0 ] 2>/dev/null && echo "127.0.0.1:$cdp_p" || echo "off (opt-in)")"
+      check 1 cdp "in-process CDP ready for chromium panes; tcp_cdp=$([ "$cdp_p" -gt 0 ] 2>/dev/null && echo "127.0.0.1:$cdp_p" || echo "off (opt-in)")"
       if [ "$(jq -r '.rex_version // empty' <<<"$h")" != "" ]; then check 1 app-rex "RexChrome runs $(jq -r .rex_bin <<<"$h")"
       else check 0 app-rex "RexChrome can't run $(jq -r .rex_bin <<<"$h")"; fi
       if [ "$(jq -r .rex_windows <<<"$h")" -gt 0 ]; then check 1 window "RexChrome sees $(jq -r .rex_windows <<<"$h") Rex window(s)"
@@ -141,13 +142,15 @@ case "$cmd" in
     ;;
 
   open|new)
-    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1
+    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1 engine="${REXCHROME_ENGINE:-chromium}"
     while [ $# -gt 0 ]; do
       case "$1" in
         --split) need $# "$1"; split="$2"; shift 2 ;;
         --split=*) split="${1#*=}"; shift ;;
         --ratio) need $# "$1"; ratio="$2"; shift 2 ;;
         --ratio=*) ratio="${1#*=}"; shift ;;
+        --engine) need $# "$1"; engine="$2"; shift 2 ;;
+        --engine=*) engine="${1#*=}"; shift ;;
         -b|--block) need $# "$1"; anchor="$2"; shift 2 ;;
         -s|--session) need $# "$1"; session="$2"; shift 2 ;;
         --tab) tab=1; shift ;;
@@ -163,19 +166,20 @@ case "$cmd" in
         *) url="$1"; shift ;;
       esac
     done
+    case "$engine" in chromium|webkit) ;; *) die "invalid --engine \"$engine\": use chromium or webkit" ;; esac
     command -v rex >/dev/null 2>&1 || die "rex command isn't on PATH."
     ensure_app
     pb="$(pane_bin)"
     app="$(app_path)"
-    opts=(--shell=none --label chromium --json --focus="$focus")
+    opts=(--shell=none --label "$engine" --json --focus="$focus")
     [ -n "$session" ] && opts+=(-s "$session")
     if [ "$tab" = 1 ]; then
-      res="$(rex run "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+      res="$(rex run "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
     else
       opts+=(--split="$split")
       [ -n "$ratio" ] && opts+=(--ratio "$ratio")
       [ -n "$anchor" ] && opts+=(-b "$anchor")
-      res="$(rex split "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+      res="$(rex split "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
     fi
     id="$(jq -r '.block_ids[0] // empty' <<<"$res" 2>/dev/null)"
     [ -n "$id" ] || die "Rex didn't open a pane: $res"

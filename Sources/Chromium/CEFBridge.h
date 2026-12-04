@@ -22,30 +22,43 @@ typedef struct {
   void (*on_before_close)(int64_t handle, void* ctx);
   void (*on_got_focus)(int64_t handle, void* ctx);
   void (*on_open_url_in_pane)(int64_t handle, const char* url, void* ctx);
+  void (*on_render_crash)(int64_t handle, int status, const char* reason, void* ctx);
+  void (*on_download)(int64_t handle, const char* path, bool complete, void* ctx);
 } CefBridgeCallbacks;
 
 // Must be called before touching NSApplication.shared in Swift/Obj-C so that
 // NSApp is a RexChromeApplication conforming to CefAppProtocol.
+// Does NOT load CEF or spawn any helper processes.
 void cef_bridge_prepare_application(void);
 
-// Loads Chromium Embedded Framework from Contents/Frameworks and initializes CEF.
-// remote_debugging_port <= 0 disables TCP CDP (in-process CDP still works).
-// When > 0, binds strictly to 127.0.0.1.
+// Registers the quit callback invoked on Cmd-Q / SIGINT / SIGTERM before CEF is initialized.
+void cef_bridge_set_quit_callback(CefBridgeQuitRequestedCallback on_quit_requested);
+
+// Lazily loads Chromium Embedded Framework from Contents/Frameworks and initializes CEF.
+// - remote_debugging_port <= 0 disables TCP CDP (in-process CDP still works).
+//   When > 0, binds strictly to 127.0.0.1.
+// - external_pump == true integrates CEF into an already-running AppKit [NSApp run] loop
+//   via OnScheduleMessagePumpWork + CefDoMessageLoopWork (enabling true lazy init).
+// - external_pump == false expects the caller to invoke cef_bridge_run_message_loop().
 // Returns 1 on success, 0 on failure.
 int cef_bridge_init(int argc,
                     char* const* argv,
                     const char* root_cache_path,
                     int remote_debugging_port,
+                    bool external_pump,
                     CefBridgeReadyCallback on_ready,
                     CefBridgeQuitRequestedCallback on_quit_requested);
 
-// Runs the native macOS AppKit / CEF message loop (blocks until quit).
+// Returns 1 if CEF has been initialized in this process, 0 otherwise.
+int cef_bridge_is_initialized(void);
+
+// Runs the native macOS AppKit / CEF message loop (when external_pump == false).
 void cef_bridge_run_message_loop(void);
 
-// Closes all open browsers and exits the message loop cleanly once closed.
+// Closes all open CEF browsers and exits the active message loop cleanly.
 void cef_bridge_request_quit(void);
 
-// Shuts down CEF and unloads the framework. Call after run_message_loop returns.
+// Shuts down CEF and unloads the framework (no-op if CEF was never initialized).
 void cef_bridge_shutdown(void);
 
 // Returns static version info string (CEF + Chromium version).
@@ -74,7 +87,6 @@ void cef_bridge_close_devtools(int64_t handle);
 
 // Sends an in-process Chrome DevTools Protocol method call directly to the
 // browser (no TCP debugging port required; works even when window is hidden).
-// Returns 1 if dispatched (callback will fire on UI thread), 0 on immediate error.
 int cef_bridge_send_cdp(int64_t handle,
                         const char* method,
                         const char* params_json,

@@ -1,10 +1,28 @@
 APP := build/RexChrome.app
+PREFIX ?= $(HOME)/.local
+APPDIR ?= $(HOME)/Applications
 CMAKE_DIR := build/cmake
 CEF_FRAMEWORK := third_party/cef/current/Release/Chromium Embedded Framework.framework
 ARCH := $(shell uname -m)
 NCPU := $(shell sysctl -n hw.ncpu)
 
-.PHONY: fetch-cef build-cef build-poc build clean
+SWIFT_SOURCES := \
+	Sources/Core/Config.swift \
+	Sources/Core/Rex.swift \
+	Sources/Core/Geometry.swift \
+	Sources/Core/OverlayWindow.swift \
+	Sources/Core/PaneSurface.swift \
+	Sources/Core/Tracker.swift \
+	Sources/Browser/BrowserBackend.swift \
+	Sources/Browser/BrowserJS.swift \
+	Sources/Browser/BrowserPanel.swift \
+	Sources/WebKit/WebKitBackend.swift \
+	Sources/Chromium/ChromiumBackend.swift \
+	Sources/API/Server.swift \
+	Sources/API/App.swift \
+	Sources/main.swift
+
+.PHONY: fetch-cef build-cef build-poc build test install uninstall clean
 
 fetch-cef:
 	./scripts/fetch-cef.sh
@@ -21,20 +39,19 @@ build-poc: $(CMAKE_DIR)/Makefile
 
 build: build-cef $(APP)
 
-$(APP): Sources/RexChrome/RexChrome.swift Sources/RexChrome/Info.plist Sources/Chromium/CEFBridge.h $(CMAKE_DIR)/libcef_bridge.a bin/rexchrome-pane bin/rexchrome
+$(APP): $(SWIFT_SOURCES) Sources/RexChrome/Info.plist Sources/Chromium/CEFBridge.h $(CMAKE_DIR)/libcef_bridge.a bin/rexchrome-pane bin/rexchrome
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources $(APP)/Contents/Frameworks
 	swiftc -O -swift-version 5 -target $(ARCH)-apple-macos14 \
 		-import-objc-header Sources/Chromium/CEFBridge.h \
-		Sources/RexChrome/RexChrome.swift \
+		$(SWIFT_SOURCES) \
 		-L $(CMAKE_DIR) -L $(CMAKE_DIR)/libcef_dll_wrapper \
 		-lcef_bridge -lcef_dll_wrapper -lc++ \
-		-framework AppKit -framework Cocoa -framework IOSurface \
+		-framework AppKit -framework Cocoa -framework WebKit -framework IOSurface \
 		-framework Network -framework Security -framework CoreGraphics \
 		-o $(APP)/Contents/MacOS/RexChrome
 	cp Sources/RexChrome/Info.plist $(APP)/Contents/Info.plist
 	cp bin/rexchrome-pane bin/rexchrome $(APP)/Contents/Resources/
 	chmod +x $(APP)/Contents/Resources/rexchrome-pane $(APP)/Contents/Resources/rexchrome
-	# Bundle Chromium Embedded Framework once (incremental builds stay fast)
 	@if [ ! -e "$(APP)/Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" ]; then \
 		mkdir -p "$(APP)/Contents/Frameworks/Chromium Embedded Framework.framework/Versions"; \
 		cp -R "$(CEF_FRAMEWORK)" "$(APP)/Contents/Frameworks/Chromium Embedded Framework.framework/Versions/A"; \
@@ -44,12 +61,32 @@ $(APP): Sources/RexChrome/RexChrome.swift Sources/RexChrome/Info.plist Sources/C
 			ln -sf "Versions/A/Resources" "Resources" && \
 			cd Versions && ln -sf "A" "Current"; \
 	fi
-	# Bundle the 5 sandboxed CEF helper apps
 	rm -rf "$(APP)/Contents/Frameworks/RexChrome Helper"*.app
 	cp -R $(CMAKE_DIR)/rexchrome_helpers/RexChrome\ Helper*.app "$(APP)/Contents/Frameworks/"
 	codesign --force --sign - --deep "$(APP)"
 	touch $(APP)
 	@echo "Built $(APP)"
+
+test:
+	mkdir -p build/tests
+	swiftc -swift-version 5 -target $(ARCH)-apple-macos14 \
+		Sources/Core/Config.swift Sources/Core/Rex.swift Sources/Core/Geometry.swift \
+		Tests/Geometry/GeometryTests.swift \
+		-framework CoreGraphics -framework Foundation -framework Security \
+		-o build/tests/geometry-tests
+	./build/tests/geometry-tests
+
+install: build
+	-pkill -x RexChrome
+	mkdir -p $(APPDIR) $(PREFIX)/bin
+	rm -rf "$(APPDIR)/RexChrome.app" && cp -R "$(APP)" "$(APPDIR)/"
+	ln -sf "$(APPDIR)/RexChrome.app/Contents/Resources/rexchrome" "$(PREFIX)/bin/rexchrome"
+	@echo "Installed $(APPDIR)/RexChrome.app and $(PREFIX)/bin/rexchrome"
+	@echo "Optional Rex Lua plugin available at lua/init.lua (not auto-injected into ~/.config/rex/init.lua)"
+
+uninstall:
+	-pkill -x RexChrome
+	rm -rf "$(APPDIR)/RexChrome.app" "$(PREFIX)/bin/rexchrome"
 
 clean:
 	rm -rf build

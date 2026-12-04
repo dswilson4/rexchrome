@@ -146,7 +146,7 @@ int main(int argc, char* argv[]) {
                                                attributes:nil
                                                     error:nil];
 
-    if (!cef_bridge_init(argc, argv, cacheDir.UTF8String, cdp_port, on_cef_ready, nullptr)) {
+    if (!cef_bridge_init(argc, argv, cacheDir.UTF8String, cdp_port, false, on_cef_ready, nullptr)) {
       fprintf(stderr, "[cefpoc] cef_bridge_init failed\n");
       return 1;
     }
