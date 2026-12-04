@@ -9,6 +9,7 @@ id="${REX_BLOCK:?rexchrome-pane must run inside a Rex pane}"
 session="${REX_SESSION:?rexchrome-pane must run inside a Rex pane}"
 focus="${REXCHROME_FOCUS:-false}"
 engine="${REXCHROME_ENGINE:-chromium}"
+profile="${REXCHROME_PROFILE:-default}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 command -v jq >/dev/null 2>&1 || { printf '  rexchrome needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
@@ -49,8 +50,8 @@ ensure_app() {
 
 register() {
   local out
-  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --arg e "$engine" --argjson f "$focus" \
-    '{id:$id, session:$s, url:$u, engine:$e, focus:$f}')")"
+  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --arg e "$engine" --arg p "$profile" --argjson f "$focus" \
+    '{id:$id, session:$s, url:$u, engine:$e, profile:$p, focus:$f}')")"
   if jq -e '.id' >/dev/null 2>&1 <<<"$out"; then
     show "rexchrome ($engine) · ${url:-blank}"
   else

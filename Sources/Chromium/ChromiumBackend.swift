@@ -99,12 +99,19 @@ final class ChromiumRuntime {
       let path = pathPtr.map { String(cString: $0) } ?? ""
       log("handle=\(handle) download \(complete ? "completed" : "started"): \(path)")
     }
+    cbs.on_cdp_event = { handle, methodPtr, paramsPtr, _ in
+      guard let b = ChromiumRuntime.shared.backendsByHandle[handle], let methodPtr else { return }
+      let method = String(cString: methodPtr)
+      let paramsStr = paramsPtr.map { String(cString: $0) } ?? "{}"
+      b.handleCDPEvent(method: method, paramsJSON: paramsStr)
+    }
     return cbs
   }
 }
 
-final class ChromiumBackend: BrowserBackend, CDPBackendCapability {
+final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBackendCapability {
   let engine: BrowserEngine = .chromium
+  let profile: String
   let containerView = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 450))
   var view: NSView { containerView }
   weak var delegate: BrowserBackendDelegate?
@@ -118,8 +125,15 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability {
   var lastError: String?
   let supportsOffscreenInput = true
 
-  init?(initialURL: String) {
+  private var consoleBuffer: [[String: Any]] = []
+  private var networkBuffer: [[String: Any]] = []
+  private var pendingRequests: [String: [String: Any]] = [:]
+  private let maxBufferSize = 200
+
+  init?(initialURL: String, profile rawProfile: String = "default") {
     guard ChromiumRuntime.shared.ensureInitialized() else { return nil }
+    let cleanProfile = rawProfile.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }
+    self.profile = (cleanProfile.isEmpty || cleanProfile == "." || cleanProfile == "..") ? "default" : cleanProfile
     let normalized = BrowserPanel.normalize(initialURL)?.absoluteString ?? "about:blank"
     if !initialURL.isEmpty {
       currentURL = normalized
@@ -127,11 +141,13 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability {
     }
     let cbs = ChromiumRuntime.makeCallbacks()
     let b = containerView.bounds
+    let profileArg: String? = self.profile == "default" ? nil : self.profile
     cefHandle = cef_bridge_create_browser(
       Unmanaged.passUnretained(containerView).toOpaque(),
       Int32(max(100, Int(b.width))),
       Int32(max(100, Int(b.height))),
       normalized,
+      profileArg,
       cbs,
       nil
     )
@@ -141,6 +157,132 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability {
   func handleCreated() {
     let b = containerView.bounds
     cef_bridge_resize_browser(cefHandle, Int32(b.width), Int32(b.height))
+    // Enable in-process CDP telemetry domains so `console` and `network` are always populated.
+    sendCDP(method: "Runtime.enable") { _, _ in }
+    sendCDP(method: "Log.enable") { _, _ in }
+    sendCDP(method: "Network.enable") { _, _ in }
+  }
+
+  func handleCDPEvent(method: String, paramsJSON: String) {
+    guard let obj = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) as? [String: Any] else { return }
+    let ts = ISO8601DateFormatter().string(from: Date())
+
+    switch method {
+    case "Runtime.consoleAPICalled":
+      let level = (obj["type"] as? String) ?? "log"
+      let args = (obj["args"] as? [[String: Any]]) ?? []
+      let parts = args.map { a -> String in
+        if let v = a["value"] { return "\(v)" }
+        if let d = a["description"] as? String { return d }
+        return (a["type"] as? String) ?? ""
+      }
+      var entry: [String: Any] = ["ts": ts, "level": level, "text": parts.joined(separator: " ")]
+      if let stack = obj["stackTrace"] as? [String: Any],
+         let frames = stack["callFrames"] as? [[String: Any]],
+         let f = frames.first {
+        if let u = f["url"] as? String, !u.isEmpty { entry["source"] = u }
+        if let l = f["lineNumber"] as? Int { entry["line"] = l + 1 }
+      }
+      appendConsole(entry)
+
+    case "Runtime.exceptionThrown":
+      let ex = obj["exceptionDetails"] as? [String: Any] ?? [:]
+      let desc = (ex["exception"] as? [String: Any])?["description"] as? String
+        ?? (ex["text"] as? String) ?? "Uncaught exception"
+      var entry: [String: Any] = ["ts": ts, "level": "error", "text": desc]
+      if let u = ex["url"] as? String, !u.isEmpty { entry["source"] = u }
+      if let l = ex["lineNumber"] as? Int { entry["line"] = l + 1 }
+      appendConsole(entry)
+
+    case "Log.entryAdded":
+      guard let e = obj["entry"] as? [String: Any] else { return }
+      var entry: [String: Any] = [
+        "ts": ts,
+        "level": (e["level"] as? String) ?? "info",
+        "text": (e["text"] as? String) ?? "",
+      ]
+      if let u = e["url"] as? String, !u.isEmpty { entry["source"] = u }
+      if let l = e["lineNumber"] as? Int { entry["line"] = l }
+      appendConsole(entry)
+
+    case "Network.requestWillBeSent":
+      guard let rid = obj["requestId"] as? String,
+            let req = obj["request"] as? [String: Any] else { return }
+      pendingRequests[rid] = [
+        "ts": ts,
+        "method": (req["method"] as? String) ?? "GET",
+        "url": (req["url"] as? String) ?? "",
+        "type": (obj["type"] as? String) ?? "",
+      ]
+      if pendingRequests.count > maxBufferSize * 2 {
+        pendingRequests.removeAll()
+      }
+
+    case "Network.responseReceived":
+      guard let rid = obj["requestId"] as? String,
+            let resp = obj["response"] as? [String: Any] else { return }
+      var item = pendingRequests.removeValue(forKey: rid) ?? ["ts": ts, "method": "GET"]
+      let status = (resp["status"] as? Int) ?? 0
+      item["url"] = (resp["url"] as? String) ?? (item["url"] as? String ?? "")
+      item["status"] = status
+      item["ok"] = (status >= 200 && status < 400)
+      if let t = obj["type"] as? String, !t.isEmpty { item["type"] = t }
+      if let mime = resp["mimeType"] as? String { item["mime"] = mime }
+      appendNetwork(item)
+
+    case "Network.loadingFailed":
+      guard let rid = obj["requestId"] as? String else { return }
+      var item = pendingRequests.removeValue(forKey: rid) ?? ["ts": ts, "method": "GET", "url": ""]
+      item["status"] = 0
+      item["ok"] = false
+      item["error"] = (obj["errorText"] as? String) ?? "loading failed"
+      if let t = obj["type"] as? String, !t.isEmpty { item["type"] = t }
+      appendNetwork(item)
+
+    default:
+      break
+    }
+  }
+
+  private func appendConsole(_ entry: [String: Any]) {
+    consoleBuffer.append(entry)
+    if consoleBuffer.count > maxBufferSize {
+      consoleBuffer.removeFirst(consoleBuffer.count - maxBufferSize)
+    }
+  }
+
+  private func appendNetwork(_ item: [String: Any]) {
+    networkBuffer.append(item)
+    if networkBuffer.count > maxBufferSize {
+      networkBuffer.removeFirst(networkBuffer.count - maxBufferSize)
+    }
+  }
+
+  func consoleEntries(clear: Bool, errorsOnly: Bool, limit: Int) -> [[String: Any]] {
+    var list = consoleBuffer
+    if clear { consoleBuffer.removeAll() }
+    if errorsOnly {
+      list = list.filter {
+        let lvl = ($0["level"] as? String ?? "").lowercased()
+        return lvl == "error" || lvl == "warning" || lvl == "warn" || lvl == "assert"
+      }
+    }
+    if limit > 0 && list.count > limit {
+      list = Array(list.suffix(limit))
+    }
+    return list
+  }
+
+  func networkRequests(clear: Bool, errorsOnly: Bool, limit: Int) -> [[String: Any]] {
+    var list = networkBuffer
+    if clear { networkBuffer.removeAll() }
+    if errorsOnly {
+      list = list.filter { ($0["ok"] as? Bool) == false }
+    }
+    if limit > 0 && list.count > limit {
+      list = Array(list.suffix(limit))
+    }
+    return list
   }
 
   func resize(to size: CGSize) {

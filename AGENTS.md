@@ -1,0 +1,57 @@
+# rexchrome for coding agents
+
+`rexchrome` opens native Chromium (CEF Alloy) or WebKit browser panes inside Rex. Print this guide at any time with `rexchrome skill`.
+
+## Check health
+
+```sh
+rexchrome doctor
+```
+
+## Open and drive panes
+
+Always capture the pane ID returned by `open` and pass `-b "$id"` on every follow-up command so you don't act on another session's pane.
+
+```sh
+id=$(rexchrome open --focus=false http://localhost:3000/)
+rexchrome snapshot -b "$id"
+rexchrome click -b "$id" e3
+rexchrome type -b "$id" --clear --submit e1 'search query'
+rexchrome press -b "$id" escape
+rexchrome eval -b "$id" 'document.title'
+rexchrome wait -b "$id" --text 'Ready' --timeout 15
+rexchrome screenshot -b "$id" /tmp/pane.png
+rexchrome console -b "$id" --errors
+rexchrome network -b "$id" --errors
+rexchrome close -b "$id"
+```
+
+### Engine and profile selection
+
+- `--engine chromium` (default): Blink/V8 via CEF, in-process CDP, works even when the pane is off-screen or on another macOS Space, supports `console`, `network`, and `cdp`.
+- `--engine webkit`: system `WKWebView`; never loads CEF if no Chromium panes are opened. `click`/`type`/`press` require the pane to be visible on screen.
+- `--profile <name>`: isolated cookies and `localStorage` per profile (e.g. `--profile tenant-a` vs `--profile tenant-b`).
+
+### Inspecting JS errors and failed HTTP calls
+
+Every Chromium pane buffers the last 200 console messages/exceptions and HTTP requests via in-process CDP without needing Playwright or an open TCP debugging port:
+
+```sh
+rexchrome console -b "$id" --errors --json
+rexchrome network -b "$id" --errors --json
+rexchrome console -b "$id" --clear >/dev/null
+```
+
+### Attaching Playwright or `chrome-devtools` MCP
+
+When `"cdp_port"` is set in `~/.rexchrome/config.json` (or `REXCHROME_CDP_PORT=9229` on launch), Chromium exposes CDP on `127.0.0.1` only:
+
+```sh
+rexchrome cdp -b "$id"   # prints deterministic target_id, http_url, and ws_url
+```
+
+Connect Playwright with `chromium.connectOverCDP("http://127.0.0.1:9229")` and call `await browser.close()` when done (this detaches without closing the Rex pane).
+
+## Control API
+
+`RexChrome.app` listens on `127.0.0.1:18803`. Requests are `POST` JSON with `x-rexchrome-token` set to `~/.rexchrome/token` (mode 600). Requests carrying browser `Origin` or `Sec-Fetch-*` headers are rejected.

@@ -55,22 +55,26 @@ An optional Rex Lua plugin is provided at [lua/init.lua](lua/init.lua) (`ctrl+sh
 ```sh
 ./bin/rexchrome doctor
 
-# Open a Chromium pane (default) or a WebKit pane in the same running app
-id=$(./bin/rexchrome open http://localhost:3000/)
-wk=$(./bin/rexchrome open --engine webkit --split=below http://localhost:3000/)
+# Open a Chromium pane (default), WebKit pane, or an isolated named profile
+id=$(rexchrome open http://localhost:3000/)
+wk=$(rexchrome open --engine webkit --split=below http://localhost:3000/)
+p2=$(rexchrome open --profile tenant-b http://localhost:3000/)
 ```
 
 Drive a pane from a shell or agent (Chromium panes support all commands on-screen and off-screen):
 
 ```sh
-./bin/rexchrome snapshot -b "$id"
-./bin/rexchrome click -b "$id" e3
-./bin/rexchrome type -b "$id" --clear --submit e1 "hello"
-./bin/rexchrome press -b "$id" escape
-./bin/rexchrome eval -b "$id" "document.title"
-./bin/rexchrome screenshot -b "$id" /tmp/pane.png
-./bin/rexchrome cdp -b "$id"
-./bin/rexchrome close -b "$id"
+rexchrome snapshot -b "$id"
+rexchrome click -b "$id" e3
+rexchrome type -b "$id" --clear --submit e1 "hello"
+rexchrome press -b "$id" escape
+rexchrome eval -b "$id" "document.title"
+rexchrome screenshot -b "$id" /tmp/pane.png
+rexchrome console -b "$id" --errors
+rexchrome network -b "$id" --errors
+rexchrome cdp -b "$id"
+rexchrome skill
+rexchrome close -b "$id"
 ```
 
 ### Attaching Playwright or `chrome-devtools` MCP
@@ -106,6 +110,7 @@ await browser.close(); // detaches without closing the Rex pane
 
 ## Docs and benchmarks
 
+- [AGENTS.md](AGENTS.md) — coding-agent CLI guide (also printed by `rexchrome skill`)
 - [docs/architecture.md](docs/architecture.md) — module boundaries (`PaneSurface`, `BrowserBackend`, lazy CEF pump, deterministic target mapping)
 - [docs/baseline-audit.md](docs/baseline-audit.md) — upstream `rexweb` audit and WebKit baseline
 - [docs/phase-1-2-poc-report.md](docs/phase-1-2-poc-report.md) — Phase 1–2 PoC verification and initial benchmarks

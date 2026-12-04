@@ -82,6 +82,7 @@ struct PendingBrowserSpec {
   int width = 400;
   int height = 300;
   std::string initial_url;
+  std::string profile_name;
   CefBridgeCallbacks callbacks = {};
   void* ctx = nullptr;
 };
@@ -111,11 +112,13 @@ struct RuntimeState {
   bool pump_reentrant = false;
   dispatch_source_t pump_timer = nil;
   dispatch_source_t heartbeat_timer = nil;
+  std::string root_cache_path;
   int remote_debugging_port = 0;
   CefBridgeReadyCallback on_ready = nullptr;
   CefBridgeQuitRequestedCallback on_quit_requested = nullptr;
   int64_t next_handle = 1;
   std::unordered_map<int64_t, std::unique_ptr<PaneRecord>> panes;
+  std::unordered_map<std::string, CefRefPtr<CefRequestContext>> profile_contexts;
   std::deque<PendingBrowserSpec> pending_creations;
 };
 
@@ -212,12 +215,13 @@ void start_heartbeat_timer() {
   if (st.heartbeat_timer || !st.external_pump) {
     return;
   }
-  // Light 33ms safety pump per cef_app.h when CEF is active.
+  // Low-rate 150ms fallback pump when idle; OnScheduleMessagePumpWork wakes
+  // immediately (0-33ms) whenever Chromium schedules active tasks.
   dispatch_source_t hb = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
   dispatch_source_set_timer(hb,
-                            dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC),
-                            33 * NSEC_PER_MSEC,
-                            5 * NSEC_PER_MSEC);
+                            dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
+                            150 * NSEC_PER_MSEC,
+                            20 * NSEC_PER_MSEC);
   dispatch_source_set_event_handler(hb, ^{
     do_external_work();
   });
@@ -323,6 +327,26 @@ class PaneDevToolsObserver final : public CefDevToolsMessageObserver {
                        result && result_size > 0 ? result_size : 2);
       pending.callback(success, json.c_str(), pending.ctx);
     }
+  }
+
+  void OnDevToolsEvent(CefRefPtr<CefBrowser> browser,
+                       const CefString& method,
+                       const void* params,
+                       size_t params_size) override {
+    (void)browser;
+    CEF_REQUIRE_UI_THREAD();
+    auto it = state().panes.find(handle_);
+    if (it == state().panes.end()) {
+      return;
+    }
+    PaneRecord* rec = it->second.get();
+    if (!rec->callbacks.on_cdp_event) {
+      return;
+    }
+    std::string m = method.ToString();
+    std::string json(params && params_size > 0 ? static_cast<const char*>(params) : "{}",
+                     params && params_size > 0 ? params_size : 2);
+    rec->callbacks.on_cdp_event(handle_, m.c_str(), json.c_str(), rec->ctx);
   }
 
   void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {
@@ -797,6 +821,46 @@ class PaneClient final : public CefClient,
   IMPLEMENT_REFCOUNTING(PaneClient);
 };
 
+std::string sanitize_profile_name(const std::string& raw) {
+  std::string out;
+  for (unsigned char ch : raw) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.') {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  if (out.empty() || out == "." || out == ".." || out == "default") {
+    return "";
+  }
+  return out;
+}
+
+CefRefPtr<CefRequestContext> request_context_for_profile(const std::string& raw_name) {
+  std::string name = sanitize_profile_name(raw_name);
+  if (name.empty()) {
+    return nullptr;  // Use shared default global context.
+  }
+  RuntimeState& st = state();
+  auto it = st.profile_contexts.find(name);
+  if (it != st.profile_contexts.end()) {
+    return it->second;
+  }
+  CefRequestContextSettings ctx_settings;
+  if (!st.root_cache_path.empty()) {
+    std::string dir = st.root_cache_path + "/profiles/" + name;
+    NSString* nsDir = [NSString stringWithUTF8String:dir.c_str()];
+    [[NSFileManager defaultManager] createDirectoryAtPath:nsDir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    CefString(&ctx_settings.cache_path).FromString(dir);
+    ctx_settings.persist_session_cookies = 1;
+  }
+  CefRefPtr<CefRequestContext> ctx = CefRequestContext::CreateContext(ctx_settings, nullptr);
+  st.profile_contexts[name] = ctx;
+  return ctx;
+}
+
 void spawn_browser_now(const PendingBrowserSpec& spec) {
   CEF_REQUIRE_UI_THREAD();
   NSView* parent = (__bridge_transfer NSView*)spec.parent_nsview;
@@ -815,12 +879,13 @@ void spawn_browser_now(const PendingBrowserSpec& spec) {
   window_info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
 
   CefBrowserSettings browser_settings;
+  CefRefPtr<CefRequestContext> req_ctx = request_context_for_profile(spec.profile_name);
   CefBrowserHost::CreateBrowser(window_info,
                                 rec->client,
                                 spec.initial_url.empty() ? "about:blank" : spec.initial_url,
                                 browser_settings,
                                 nullptr,
-                                nullptr);
+                                req_ctx);
 }
 
 class RexChromeCefApp final : public CefApp, public CefBrowserProcessHandler {
@@ -914,6 +979,7 @@ int cef_bridge_init(int argc,
   settings.log_severity = LOGSEVERITY_WARNING;
 
   if (root_cache_path && root_cache_path[0] != '\0') {
+    st.root_cache_path = root_cache_path;
     CefString(&settings.root_cache_path).FromString(root_cache_path);
     CefString(&settings.cache_path).FromString(root_cache_path);
     settings.persist_session_cookies = 1;
@@ -991,6 +1057,7 @@ void cef_bridge_shutdown(void) {
     return;
   }
   cancel_pump_timers();
+  st.profile_contexts.clear();
   CefShutdown();
   st.initialized = false;
   st.context_initialized = false;
@@ -1006,6 +1073,7 @@ int64_t cef_bridge_create_browser(void* parent_nsview,
                                   int width,
                                   int height,
                                   const char* initial_url,
+                                  const char* profile_name,
                                   CefBridgeCallbacks callbacks,
                                   void* ctx) {
   RuntimeState& st = state();
@@ -1025,6 +1093,7 @@ int64_t cef_bridge_create_browser(void* parent_nsview,
   spec.width = width;
   spec.height = height;
   spec.initial_url = initial_url ? initial_url : "about:blank";
+  spec.profile_name = profile_name ? profile_name : "";
   spec.callbacks = callbacks;
   spec.ctx = ctx;
 

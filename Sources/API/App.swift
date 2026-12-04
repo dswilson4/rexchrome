@@ -96,7 +96,7 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
     }
     if m == [.command, .shift], c == "r" { p.backend.reload(ignoreCache: true); return true }
     if m == [.command, .option], c == "i" { p.backend.openDevTools(); return true }
-    if m == [.command, .shift], c == "b" { openPane(beside: p.id, session: p.session, url: "", engine: p.backend.engine); return true }
+    if m == [.command, .shift], c == "b" { openPane(beside: p.id, session: p.session, url: "", engine: p.backend.engine, profile: p.backend.profile); return true }
     if m == [.control, .option] || m == [.control, .option, .function] || m == [.control, .option, .numericPad, .function] {
       let dir: String? = [123: "left", 124: "right", 125: "down", 126: "up"][Int(e.keyCode)]
       if let dir { returnToRex(p, focus: dir); return true }
@@ -139,18 +139,18 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
     p.close()
   }
 
-  func openPane(beside id: String, session: String, url: String, engine: BrowserEngine) {
+  func openPane(beside id: String, session: String, url: String, engine: BrowserEngine, profile: String = "default") {
     let pane = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/rexchrome-pane").path
     Rex.async(["split", "-s", session, "-b", id, "--split=right", "--shell=none", "--label", engine.rawValue,
-               "--", "env", "REXCHROME_FOCUS=true", "REXCHROME_ENGINE=\(engine.rawValue)", pane, url])
+               "--", "env", "REXCHROME_FOCUS=true", "REXCHROME_ENGINE=\(engine.rawValue)", "REXCHROME_PROFILE=\(profile)", pane, url])
   }
 
-  func makeBackend(engine: BrowserEngine, initialURL: String) -> BrowserBackend? {
+  func makeBackend(engine: BrowserEngine, profile: String, initialURL: String) -> BrowserBackend? {
     switch engine {
     case .webkit:
-      return WebKitBackend()
+      return WebKitBackend(profile: profile)
     case .chromium:
-      return ChromiumBackend(initialURL: initialURL)
+      return ChromiumBackend(initialURL: initialURL, profile: profile)
     }
   }
 
@@ -199,13 +199,14 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       if let p = panels[id] { return ok(p.info()) }
       let url = input["url"] as? String ?? ""
       let engine = BrowserEngine.parse(input["engine"] as? String)
-      guard let backend = makeBackend(engine: engine, initialURL: url) else {
+      let profile = (input["profile"] as? String) ?? "default"
+      guard let backend = makeBackend(engine: engine, profile: profile, initialURL: url) else {
         return fail("failed to initialize \(engine.rawValue) backend")
       }
       let p = BrowserPanel(id: id, session: session, backend: backend, initialURL: url)
       p.onOpenURLInNewPane = { [weak self, weak p] newURL in
         guard let self, let p else { return }
-        self.openPane(beside: p.id, session: p.session, url: newURL, engine: p.backend.engine)
+        self.openPane(beside: p.id, session: p.session, url: newURL, engine: p.backend.engine, profile: p.backend.profile)
       }
       p.onClosed = { [weak self] in
         self?.panels.removeValue(forKey: id)
@@ -213,7 +214,7 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       panels[id] = p
       tracker.bumpActivity(seconds: 2.0)
       tracker.refresh(session)
-      log("pane \(id.suffix(6)) registered (engine=\(engine.rawValue), url=\(url.isEmpty ? "blank" : url))")
+      log("pane \(id.suffix(6)) registered (engine=\(engine.rawValue), profile=\(backend.profile), url=\(url.isEmpty ? "blank" : url))")
       if input["focus"] as? Bool == true {
         p.focusURLWhenShown = url.isEmpty
         self.focus(p)
@@ -286,6 +287,24 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
     case "/devtools":
       p.backend.openDevTools()
       ok(["ok": true, "id": p.id, "engine": p.backend.engine.apiName])
+
+    case "/console":
+      guard let tel = p.backend as? TelemetryBackendCapability else {
+        return fail("pane \(p.id) uses WebKit; console capture requires --engine chromium")
+      }
+      let clear = input["clear"] as? Bool ?? false
+      let errorsOnly = input["errors_only"] as? Bool ?? false
+      let limit = (input["limit"] as? NSNumber)?.intValue ?? 100
+      ok(["id": p.id, "entries": tel.consoleEntries(clear: clear, errorsOnly: errorsOnly, limit: limit)])
+
+    case "/network":
+      guard let tel = p.backend as? TelemetryBackendCapability else {
+        return fail("pane \(p.id) uses WebKit; network capture requires --engine chromium")
+      }
+      let clear = input["clear"] as? Bool ?? false
+      let errorsOnly = input["errors_only"] as? Bool ?? false
+      let limit = (input["limit"] as? NSNumber)?.intValue ?? 100
+      ok(["id": p.id, "requests": tel.networkRequests(clear: clear, errorsOnly: errorsOnly, limit: limit)])
 
     case "/cdp":
       guard let cdp = p.backend as? CDPBackendCapability else {

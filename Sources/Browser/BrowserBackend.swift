@@ -28,6 +28,7 @@ protocol BrowserBackendDelegate: AnyObject {
 
 protocol BrowserBackend: AnyObject {
   var engine: BrowserEngine { get }
+  var profile: String { get }
   var view: NSView { get }
   var currentURL: String { get }
   var currentTitle: String { get }
@@ -61,4 +62,9 @@ protocol BrowserBackend: AnyObject {
 protocol CDPBackendCapability: AnyObject {
   func sendCDP(method: String, params: [String: Any]?, _ done: @escaping (Bool, [String: Any]) -> Void)
   func resolveTargetID(_ done: @escaping (String?) -> Void)
+}
+
+protocol TelemetryBackendCapability: AnyObject {
+  func consoleEntries(clear: Bool, errorsOnly: Bool, limit: Int) -> [[String: Any]]
+  func networkRequests(clear: Bool, errorsOnly: Bool, limit: Int) -> [[String: Any]]
 }

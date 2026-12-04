@@ -14,7 +14,7 @@ Usage:
   rexchrome [command] [flags]
 
 Panes:
-  open        Open a browser pane (--engine chromium|webkit, --cdp-port PORT)
+  open        Open a browser pane (--engine chromium|webkit, --profile NAME, --cdp-port PORT)
   ls, list    List open panes
   focus       Give a pane keyboard focus
   close       Close a pane
@@ -27,7 +27,7 @@ Browse:
   reload      Reload the page (--hard to bypass cache)
   info        Print URL, title, load state, and visibility
 
-Automation (works on-screen AND off-screen via in-process CDP):
+Automation (works on-screen AND off-screen via in-process CDP on Chromium panes):
   snapshot    Print interactive elements (e1, e2, ...) and page text
   click       Click an element via CDP Input.dispatchMouseEvent
   type        Type text via CDP Input.insertText (--clear, --submit)
@@ -35,10 +35,13 @@ Automation (works on-screen AND off-screen via in-process CDP):
   eval        Evaluate JavaScript via CDP Runtime.evaluate
   wait        Wait for --selector, --text, or page load
   screenshot  Save a PNG via CDP Page.captureScreenshot
-  cdp         Print targetId / CDP endpoint or run a CDP method
+  console     Print buffered JS console messages & exceptions (--errors, --clear, --limit N)
+  network     Print buffered HTTP requests & failures (--errors, --clear, --limit N)
+  cdp         Print deterministic targetId / ws_url or run a raw CDP method
 
 Setup:
-  doctor      Check RexChrome health, CEF version, and Rex visibility
+  doctor      Check RexChrome health, CEF status, and Rex visibility
+  skill       Print the guide for coding agents (AGENTS.md)
 EOF
 }
 
@@ -103,13 +106,20 @@ parse() {
 
 target() { jq -nc --arg id "$block" '{id:$id}'; }
 need() { [ "$1" -ge 2 ] || die "flag needs an argument: $2"; }
-pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [\(if .engine == "webkit" then "wk" else "cef" end)]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
+pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [\(if .engine == "webkit" then "wk" else "cef" end)\(if (.profile // "default") != "default" then ":" + .profile else "" end)]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
 print_info() { if [ "$json" = 1 ]; then jq .; else pane_line; fi; }
 
 cmd="${1:-help}"; shift || true
 
 case "$cmd" in
   help|-h|--help) help_root ;;
+
+  skill)
+    for g in "$self/AGENTS.md" "$self/../AGENTS.md" "$(app_path)/Contents/Resources/AGENTS.md"; do
+      [ -f "$g" ] && { cat "$g"; exit 0; }
+    done
+    die "AGENTS.md not found. Reinstall rexchrome."
+    ;;
 
   doctor)
     parse "$@"
@@ -142,7 +152,7 @@ case "$cmd" in
     ;;
 
   open|new)
-    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1 engine="${REXCHROME_ENGINE:-chromium}"
+    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1 engine="${REXCHROME_ENGINE:-chromium}" profile="${REXCHROME_PROFILE:-default}"
     while [ $# -gt 0 ]; do
       case "$1" in
         --split) need $# "$1"; split="$2"; shift 2 ;;
@@ -151,6 +161,8 @@ case "$cmd" in
         --ratio=*) ratio="${1#*=}"; shift ;;
         --engine) need $# "$1"; engine="$2"; shift 2 ;;
         --engine=*) engine="${1#*=}"; shift ;;
+        --profile) need $# "$1"; profile="$2"; shift 2 ;;
+        --profile=*) profile="${1#*=}"; shift ;;
         -b|--block) need $# "$1"; anchor="$2"; shift 2 ;;
         -s|--session) need $# "$1"; session="$2"; shift 2 ;;
         --tab) tab=1; shift ;;
@@ -174,12 +186,12 @@ case "$cmd" in
     opts=(--shell=none --label "$engine" --json --focus="$focus")
     [ -n "$session" ] && opts+=(-s "$session")
     if [ "$tab" = 1 ]; then
-      res="$(rex run "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+      res="$(rex run "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
     else
       opts+=(--split="$split")
       [ -n "$ratio" ] && opts+=(--ratio "$ratio")
       [ -n "$anchor" ] && opts+=(-b "$anchor")
-      res="$(rex split "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+      res="$(rex split "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
     fi
     id="$(jq -r '.block_ids[0] // empty' <<<"$res" 2>/dev/null)"
     [ -n "$id" ] || die "Rex didn't open a pane: $res"
@@ -306,6 +318,44 @@ case "$cmd" in
       body="$(jq -nc --arg id "$block" --arg p "$dir/$(basename "${rest[0]}")" '{id:$id, path:$p}')"
     fi
     api /shot "$body" | jq -r .path
+    ;;
+
+  console)
+    parse "$@"
+    clear=false errors=false limit=100
+    set -- ${rest[@]+"${rest[@]}"}
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --clear) clear=true; shift ;;
+        --errors) errors=true; shift ;;
+        --limit) need $# "$1"; limit="$2"; shift 2 ;;
+        --limit=*) limit="${1#*=}"; shift ;;
+        *) die "unknown argument: $1" ;;
+      esac
+    done
+    out="$(api /console "$(jq -nc --arg id "$block" --argjson c "$clear" --argjson e "$errors" --argjson l "$limit" \
+      '{id:$id, clear:$c, errors_only:$e, limit:$l}')")"
+    if [ "$json" = 1 ]; then jq . <<<"$out"
+    else jq -r '.entries[] | "[\(.level)] \(.text)\(if .source then " (\(.source)\(if .line then ":\(.line)" else "" end))" else "" end)"' <<<"$out"; fi
+    ;;
+
+  network)
+    parse "$@"
+    clear=false errors=false limit=100
+    set -- ${rest[@]+"${rest[@]}"}
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --clear) clear=true; shift ;;
+        --errors) errors=true; shift ;;
+        --limit) need $# "$1"; limit="$2"; shift 2 ;;
+        --limit=*) limit="${1#*=}"; shift ;;
+        *) die "unknown argument: $1" ;;
+      esac
+    done
+    out="$(api /network "$(jq -nc --arg id "$block" --argjson c "$clear" --argjson e "$errors" --argjson l "$limit" \
+      '{id:$id, clear:$c, errors_only:$e, limit:$l}')")"
+    if [ "$json" = 1 ]; then jq . <<<"$out"
+    else jq -r '.requests[] | "\(if .status == 0 then "ERR" else (.status|tostring) end)  \(.method)  \(.url)\(if .error then "  [\(.error)]" else "" end)"' <<<"$out"; fi
     ;;
 
   cdp)

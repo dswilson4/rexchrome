@@ -1,9 +1,11 @@
 import AppKit
+import CryptoKit
 import Foundation
 import WebKit
 
 final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUIDelegate {
   let engine: BrowserEngine = .webkit
+  let profile: String
   let web: WKWebView
   var view: NSView { web }
   weak var delegate: BrowserBackendDelegate?
@@ -20,11 +22,32 @@ final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUID
   private var observersRegistered = false
 
   // Distinct persistent store identifier so rexchrome never touches rexweb's store.
-  static let store = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "7A2D1E3B-8B4C-4F66-AC8B-6F4C1BFC0002")!)
+  static let defaultStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "7A2D1E3B-8B4C-4F66-AC8B-6F4C1BFC0002")!)
+  static var namedStores: [String: WKWebsiteDataStore] = [:]
 
-  override init() {
+  static func store(forProfile raw: String) -> (String, WKWebsiteDataStore) {
+    let clean = raw.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }
+    if clean.isEmpty || clean == "default" || clean == "." || clean == ".." {
+      return ("default", defaultStore)
+    }
+    if let existing = namedStores[clean] { return (clean, existing) }
+    let digest = Array(SHA256.hash(data: Data("rexchrome.webkit.profile.\(clean)".utf8)))
+    let uuid = UUID(uuid: (
+      digest[0], digest[1], digest[2], digest[3],
+      digest[4], digest[5], (digest[6] & 0x0F) | 0x40, digest[7],
+      (digest[8] & 0x3F) | 0x80, digest[9], digest[10], digest[11],
+      digest[12], digest[13], digest[14], digest[15]
+    ))
+    let store = WKWebsiteDataStore(forIdentifier: uuid)
+    namedStores[clean] = store
+    return (clean, store)
+  }
+
+  init(profile rawProfile: String = "default") {
+    let (resolvedProfile, dataStore) = WebKitBackend.store(forProfile: rawProfile)
+    self.profile = resolvedProfile
     let conf = WKWebViewConfiguration()
-    conf.websiteDataStore = WebKitBackend.store
+    conf.websiteDataStore = dataStore
     conf.applicationNameForUserAgent = "Version/26.4 Safari/605.1.15"
     conf.preferences.isElementFullscreenEnabled = true
     conf.allowsAirPlayForMediaPlayback = true

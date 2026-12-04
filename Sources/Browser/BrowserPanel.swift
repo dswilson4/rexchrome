@@ -148,6 +148,7 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
       "id": id,
       "session": session,
       "engine": backend.engine.apiName,
+      "profile": backend.profile,
       "url": backend.currentURL,
       "title": backend.currentTitle,
       "loading": backend.isLoading,

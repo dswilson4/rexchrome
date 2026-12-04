@@ -107,6 +107,7 @@ static void on_cef_ready(void) {
                                                (int)g_container.bounds.size.width,
                                                (int)g_container.bounds.size.height,
                                                g_initial_url.c_str(),
+                                               nullptr,
                                                cbs,
                                                nullptr);
   fprintf(stderr, "[cefpoc] created browser handle=%lld url=%s (%s)\n",

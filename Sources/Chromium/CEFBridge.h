@@ -24,6 +24,7 @@ typedef struct {
   void (*on_open_url_in_pane)(int64_t handle, const char* url, void* ctx);
   void (*on_render_crash)(int64_t handle, int status, const char* reason, void* ctx);
   void (*on_download)(int64_t handle, const char* path, bool complete, void* ctx);
+  void (*on_cdp_event)(int64_t handle, const char* method, const char* params_json, void* ctx);
 } CefBridgeCallbacks;
 
 // Must be called before touching NSApplication.shared in Swift/Obj-C so that
@@ -65,11 +66,14 @@ void cef_bridge_shutdown(void);
 const char* cef_bridge_version_string(void);
 
 // Creates a native GPU-accelerated Alloy CEF browser embedded as a child NSView
-// inside parent_nsview. Returns a positive handle ID.
+// inside parent_nsview. profile_name NULL/""/"default" uses the shared default
+// profile; any other name creates/reuses an isolated CefRequestContext under
+// <root_cache_path>/profiles/<profile_name>. Returns a positive handle ID.
 int64_t cef_bridge_create_browser(void* parent_nsview,
                                   int width,
                                   int height,
                                   const char* initial_url,
+                                  const char* profile_name,
                                   CefBridgeCallbacks callbacks,
                                   void* ctx);
 
