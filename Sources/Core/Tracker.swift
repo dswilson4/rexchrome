@@ -46,7 +46,7 @@ final class Tracker {
       self.insets = RexPrefs.read()
       self.learnWindows()
     }
-    Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+    Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
       self?.refreshAll()
     }
     let nc = NSWorkspace.shared.notificationCenter
@@ -104,11 +104,29 @@ final class Tracker {
         h.readabilityHandler = nil
         return
       }
-      // Only wake fast tracking and refresh for structural/focus events; ignore high-frequency terminal output.
+      // Parse JSON lines and ignore noisy client_joined/client_left/client_disconnected
+      // events (which our own `rex` CLI calls emit!) and terminal output chunks.
       let chunk = String(decoding: d, as: UTF8.self)
-      if chunk.contains("\"output\"") && !chunk.contains("\"layout\"") && !chunk.contains("\"focus\"") && !chunk.contains("\"window\"") && !chunk.contains("\"block\"") {
-        return
+      var relevant = false
+      for rawLine in chunk.split(separator: "\n") {
+        guard let ld = rawLine.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: ld) as? [String: Any],
+              let topType = obj["type"] as? String else { continue }
+        if topType == "client_joined" || topType == "client_left" || topType == "client_disconnected" || topType == "client_connected" {
+          continue
+        }
+        if topType == "session_event",
+           let payload = obj["payload"] as? [String: Any],
+           let ev = payload["event"] as? [String: Any],
+           let evType = ev["type"] as? String {
+          if evType.hasPrefix("client_") || evType == "output" || evType == "terminal_output" || evType == "heartbeat" {
+            continue
+          }
+        }
+        relevant = true
+        break
       }
+      if !relevant { return }
       DispatchQueue.main.async {
         guard let self else { return }
         self.bumpActivity(seconds: 1.0)

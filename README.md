@@ -16,11 +16,11 @@ Each pane sits inside a borderless AppKit overlay window synced to Rex's pane la
 
 Measured on an Apple M3 Pro (macOS 27.2) using `/usr/bin/footprint` across each full process tree on the same local web app:
 
-| Setup | Processes | Physical footprint | Idle CPU |
+| Setup | Processes | Physical footprint | Steady idle CPU |
 | --- | ---: | ---: | ---: |
-| `rexweb` (WebKit, 1 pane) | 5 | 125.6 MB | 8.2% |
-| `rexchrome --engine webkit` (1 pane, CEF unloaded) | 2 host + WebKit XPC | 44.7 MB host + WebKit XPC | 8.1% |
-| `rexchrome --engine chromium` (CEF 158, 1 pane, settled) | 7 | 267.3 MB | 8.3% |
+| `rexweb` (WebKit, 1 pane) | 5 | 131.6 MB | 6.5% (host 5.3%) |
+| `rexchrome --engine webkit` (1 pane, CEF unloaded) | 2 host + WebKit XPC | 44.7 MB host + WebKit XPC | — |
+| `rexchrome --engine chromium` (CEF 158, 1 visible pane) | 7 | 232.8 MB | 5.5% (host 2.6%, CEF helpers 0.6%) |
 | `rexchrome --engine chromium` (CEF 158, 2 panes, shared runtime) | 8 | 348.0 MB (+33.5 MB) | — |
 
 `RexWeb.app` is ~500 KB on disk versus ~280 MB for the bundled CEF framework. When you only open `--engine webkit` panes in `rexchrome`, `Chromium Embedded Framework.framework` is not `dlopen`'d and zero Chromium helper processes launch. `rexchrome` listens on port `18803` (`~/.rexchrome`) so it coexists cleanly with `rexweb` (`18802`, `~/.rexweb`).
