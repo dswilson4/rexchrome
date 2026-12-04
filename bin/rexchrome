@@ -1,0 +1,321 @@
+#!/bin/bash
+# rexchrome: native Chromium (CEF Alloy) browser panes for Rex.
+set -eo pipefail
+
+cfg="$HOME/.rexchrome/config.json"
+port="${REXCHROME_PORT:-$(jq -r '.port // 18803' "$cfg" 2>/dev/null || echo 18803)}"
+self="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+
+help_root() {
+  cat <<'EOF'
+Native Chromium (CEF Alloy) browser panes for Rex.
+
+Usage:
+  rexchrome [command] [flags]
+
+Panes:
+  open        Open a Chromium browser pane in Rex
+  ls, list    List Chromium browser panes
+  focus       Give a browser pane the keyboard
+  close       Close a browser pane
+  devtools    Open Chrome DevTools for a pane
+
+Browse:
+  nav         Go to a URL and wait for it to load
+  back        Go back
+  forward     Go forward
+  reload      Reload the page (--hard to bypass cache)
+  info        Print URL, title, load state, and visibility
+
+Automation (works on-screen AND off-screen via in-process CDP):
+  snapshot    Print interactive elements (e1, e2, ...) and page text
+  click       Click an element via CDP Input.dispatchMouseEvent
+  type        Type text via CDP Input.insertText (--clear, --submit)
+  press       Press a key via CDP Input.dispatchKeyEvent
+  eval        Evaluate JavaScript via CDP Runtime.evaluate
+  wait        Wait for --selector, --text, or page load
+  screenshot  Save a PNG via CDP Page.captureScreenshot
+  cdp         Print targetId / CDP endpoint or run a CDP method
+
+Setup:
+  doctor      Check RexChrome health, CEF version, and Rex visibility
+EOF
+}
+
+die() { echo "Error: $*" >&2; exit 1; }
+token() { cat "$HOME/.rexchrome/token" 2>/dev/null || true; }
+
+raw() {
+  curl -s -m "${3:-2}" -X POST "http://127.0.0.1:$port$1" -H 'content-type: application/json' \
+    -H "x-rexchrome-token: $(token)" -d "${2:-{\}}"
+}
+
+app_path() {
+  if [ -n "${REXCHROME_APP:-}" ] && [ -d "$REXCHROME_APP" ]; then echo "$REXCHROME_APP"; return; fi
+  for a in "${self%/Contents/Resources}" "$self/../build/RexChrome.app" "$HOME/Applications/RexChrome.app" "/Applications/RexChrome.app"; do
+    case "$a" in *.app) [ -d "$a" ] && { echo "$a"; return; } ;; esac
+  done
+}
+
+pane_bin() {
+  for c in "$self/rexchrome-pane" "$(app_path)/Contents/Resources/rexchrome-pane"; do
+    [ -x "$c" ] && { echo "$c"; return; }
+  done
+  die "rexchrome-pane not found. Run make build."
+}
+
+ensure_app() {
+  raw /health >/dev/null 2>&1 && return 0
+  local app; app="$(app_path)"
+  [ -n "$app" ] || die "RexChrome.app not found. Run make build."
+  if [ -n "${REXCHROME_CDP_PORT:-}" ]; then
+    open -g --env "REXCHROME_CDP_PORT=$REXCHROME_CDP_PORT" "$app"
+  else
+    open -g "$app"
+  fi
+  for _ in $(seq 1 80); do raw /health >/dev/null 2>&1 && return 0; sleep 0.1; done
+  die "RexChrome.app didn't start on 127.0.0.1:$port."
+}
+
+api() {
+  local path="$1" body="${2:-{\}}" timeout="${3:-30}" out code
+  out="$(curl -s -m "$timeout" -w '\n%{http_code}' -X POST "http://127.0.0.1:$port$path" \
+    -H 'content-type: application/json' -H "x-rexchrome-token: $(token)" -d "$body")" ||
+    die "rexchrome isn't running on 127.0.0.1:$port. Open a pane with \"rexchrome open\"."
+  code="${out##*$'\n'}"; out="${out%$'\n'*}"
+  if [ "$code" -ge 400 ]; then die "$(jq -r '.error // .' <<<"$out" 2>/dev/null || echo "$out")"; fi
+  printf '%s\n' "$out"
+}
+
+block="" json=0 rest=()
+parse() {
+  rest=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -b|--block) [ $# -ge 2 ] || die "flag needs an argument: $1"; block="$2"; shift 2 ;;
+      --block=*) block="${1#*=}"; shift ;;
+      --json) json=1; shift ;;
+      -h|--help) help_root; exit 0 ;;
+      *) rest+=("$1"); shift ;;
+    esac
+  done
+}
+
+target() { jq -nc --arg id "$block" '{id:$id}'; }
+need() { [ "$1" -ge 2 ] || die "flag needs an argument: $2"; }
+pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [cef]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
+print_info() { if [ "$json" = 1 ]; then jq .; else pane_line; fi; }
+
+cmd="${1:-help}"; shift || true
+
+case "$cmd" in
+  help|-h|--help) help_root ;;
+
+  doctor)
+    parse "$@"
+    checks=() failed=0
+    check() {
+      local ok="$1" name="$2" detail="$3"
+      [ "$ok" = 1 ] || failed=1
+      checks+=("$(jq -nc --argjson ok "$([ "$ok" = 1 ] && echo true || echo false)" --arg n "$name" --arg d "$detail" '{ok:$ok, check:$n, detail:$d}')")
+      [ "$json" = 1 ] || printf '%-5s %-14s %s\n' "$([ "$ok" = 1 ] && echo ok || echo FAIL)" "$name" "$detail"
+    }
+    if command -v rex >/dev/null 2>&1 && rv="$(rex version 2>/dev/null | head -1)"; then check 1 rex "$rv"
+    else check 0 rex "rex command not on PATH"; fi
+    app="$(app_path)"
+    if [ -n "$app" ]; then check 1 app "$app"; else check 0 app "RexChrome.app not built. Run make build"; fi
+    if [ -n "$app" ] && ensure_app >/dev/null 2>&1; then
+      h="$(raw /health)"
+      check 1 running "RexChrome $(jq -r .version <<<"$h") ($(jq -r .cef_version <<<"$h")) on 127.0.0.1:$port, $(jq -r .panels <<<"$h") panes"
+      cdp_p="$(jq -r .cdp_port <<<"$h")"
+      check 1 cdp "in-process CDP ready; tcp_cdp=$([ "$cdp_p" -gt 0 ] 2>/dev/null && echo "127.0.0.1:$cdp_p" || echo "off (opt-in)")"
+      if [ "$(jq -r '.rex_version // empty' <<<"$h")" != "" ]; then check 1 app-rex "RexChrome runs $(jq -r .rex_bin <<<"$h")"
+      else check 0 app-rex "RexChrome can't run $(jq -r .rex_bin <<<"$h")"; fi
+      if [ "$(jq -r .rex_windows <<<"$h")" -gt 0 ]; then check 1 window "RexChrome sees $(jq -r .rex_windows <<<"$h") Rex window(s)"
+      else check 0 window "RexChrome sees no on-screen Rex window on current Space (off-screen CDP still works)"; fi
+      if [ -n "$(token)" ] && raw /list >/dev/null 2>&1 && jq -e '.panels' >/dev/null 2>&1 <<<"$(raw /list)"; then check 1 token "CLI auth ok"
+      else check 0 token "CLI token refused"; fi
+    else check 0 running "RexChrome isn't answering on 127.0.0.1:$port"; fi
+    if [ "$json" = 1 ]; then printf '%s\n' "${checks[@]}" | jq -s --argjson f "$failed" '{ok: ($f == 0), checks: .}'; fi
+    exit "$failed"
+    ;;
+
+  open|new)
+    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --split) need $# "$1"; split="$2"; shift 2 ;;
+        --split=*) split="${1#*=}"; shift ;;
+        --ratio) need $# "$1"; ratio="$2"; shift 2 ;;
+        --ratio=*) ratio="${1#*=}"; shift ;;
+        -b|--block) need $# "$1"; anchor="$2"; shift 2 ;;
+        -s|--session) need $# "$1"; session="$2"; shift 2 ;;
+        --tab) tab=1; shift ;;
+        --focus) if [ "${2:-}" = true ] || [ "${2:-}" = false ]; then focus="$2"; shift 2; else focus=true; shift; fi ;;
+        --focus=*) focus="${1#*=}"; shift ;;
+        --no-focus) focus=false; shift ;;
+        --no-wait) wait=0; shift ;;
+        --cdp-port) need $# "$1"; export REXCHROME_CDP_PORT="$2"; shift 2 ;;
+        --cdp-port=*) export REXCHROME_CDP_PORT="${1#*=}"; shift ;;
+        --json) json=1; shift ;;
+        -h|--help) help_root; exit 0 ;;
+        -*) die "unknown flag: $1" ;;
+        *) url="$1"; shift ;;
+      esac
+    done
+    command -v rex >/dev/null 2>&1 || die "rex command isn't on PATH."
+    ensure_app
+    pb="$(pane_bin)"
+    app="$(app_path)"
+    opts=(--shell=none --label chromium --json --focus="$focus")
+    [ -n "$session" ] && opts+=(-s "$session")
+    if [ "$tab" = 1 ]; then
+      res="$(rex run "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+    else
+      opts+=(--split="$split")
+      [ -n "$ratio" ] && opts+=(--ratio "$ratio")
+      [ -n "$anchor" ] && opts+=(-b "$anchor")
+      res="$(rex split "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+    fi
+    id="$(jq -r '.block_ids[0] // empty' <<<"$res" 2>/dev/null)"
+    [ -n "$id" ] || die "Rex didn't open a pane: $res"
+    target_id="$(jq -nc --arg id "$id" '{id:$id}')"
+    registered=0
+    for _ in $(seq 1 100); do
+      if info="$(raw /info "$target_id")" && jq -e --arg id "$id" '.id == $id' >/dev/null 2>&1 <<<"$info"; then registered=1; break; fi
+      sleep 0.1
+    done
+    if [ "$registered" = 0 ]; then
+      echo "$id"
+      die "opened pane $id, but RexChrome didn't pick it up."
+    fi
+    err=""
+    if [ "$wait" = 1 ]; then
+      out="$(curl -s -m 35 -w '\n%{http_code}' -X POST "http://127.0.0.1:$port/loaded" -H 'content-type: application/json' \
+        -H "x-rexchrome-token: $(token)" -d "$(jq -nc --arg id "$id" '{id:$id, timeout:30}')")" || out=$'{}\n000'
+      code="${out##*$'\n'}"; out="${out%$'\n'*}"
+      if [ "$code" -ge 400 ] 2>/dev/null || [ "$code" = 000 ]; then err="$(jq -r '.error // "no answer"' <<<"$out" 2>/dev/null)"; fi
+    fi
+    for _ in $(seq 1 20); do
+      info="$(raw /info "$target_id")"
+      [ "$(jq -r .visible <<<"$info" 2>/dev/null)" = true ] && break
+      sleep 0.1
+    done
+    if [ "$json" = 1 ]; then jq . <<<"$info"; else echo "$id"; fi
+    [ -z "$err" ] || die "the page didn't load: $err"
+    ;;
+
+  ls|list)
+    parse "$@"
+    out="$(api /list)"
+    if [ "$json" = 1 ]; then jq . <<<"$out"; else jq -c '.panels[]' <<<"$out" | while read -r p; do pane_line <<<"$p"; done; fi
+    ;;
+
+  info|focus|back|forward)
+    parse "$@"
+    api "/$cmd" "$(target)" 60 | print_info
+    ;;
+
+  reload)
+    parse "$@"
+    hard=false
+    for a in "${rest[@]}"; do [ "$a" = "--hard" ] && hard=true; done
+    api /reload "$(jq -nc --arg id "$block" --argjson h "$hard" '{id:$id, ignore_cache:$h}')" 60 | print_info
+    ;;
+
+  devtools)
+    parse "$@"
+    api /devtools "$(target)" | jq .
+    ;;
+
+  close)
+    parse "$@"
+    id="$(api /info "$(target)" | jq -r .id)"
+    rex block close "$id" >/dev/null 2>&1 || api /close "$(jq -nc --arg id "$id" '{id:$id}')" >/dev/null
+    [ "$json" = 1 ] && jq -nc --arg id "$id" '{closed:$id}' || echo "$id"
+    ;;
+
+  nav|go)
+    parse "$@"
+    [ ${#rest[@]} -ge 1 ] || die "nav needs a URL"
+    api /nav "$(jq -nc --arg id "$block" --arg u "${rest[0]}" '{id:$id, url:$u}')" 60 | print_info
+    ;;
+
+  snapshot|snap)
+    parse "$@"
+    out="$(api /snapshot "$(target)")"
+    if [ "$json" = 1 ]; then jq . <<<"$out"
+    else jq -r '"\(.title)\n\(.url)\n\nElements:\n\(.elements)\n\nText:\n\(.text)"' <<<"$out"; fi
+    ;;
+
+  click)
+    parse "$@"
+    [ ${#rest[@]} -ge 1 ] || die "click needs a TARGET"
+    api /click "$(jq -nc --arg id "$block" --arg t "${rest[0]}" '{id:$id, target:$t}')" | print_info
+    ;;
+
+  type|fill)
+    parse "$@"
+    clear=false submit=false words=()
+    for a in "${rest[@]}"; do
+      case "$a" in --clear) clear=true ;; --submit) submit=true ;; *) words+=("$a") ;; esac
+    done
+    [ ${#words[@]} -ge 2 ] || die "type needs TARGET and TEXT"
+    t="${words[0]}"; [ "$t" = "-" ] && t=""
+    api /type "$(jq -nc --arg id "$block" --arg t "$t" --arg x "${words[1]}" --argjson c "$clear" --argjson s "$submit" \
+      '{id:$id, target:$t, text:$x, clear:$c, submit:$s}')" | print_info
+    ;;
+
+  press|key)
+    parse "$@"
+    [ ${#rest[@]} -ge 1 ] || die "press needs a KEY"
+    api /press "$(jq -nc --arg id "$block" --arg k "${rest[0]}" '{id:$id, key:$k}')" >/dev/null
+    ;;
+
+  eval|js)
+    parse "$@"
+    [ ${#rest[@]} -ge 1 ] || die "eval needs JS"
+    api /eval "$(jq -nc --arg id "$block" --arg j "${rest[*]}" '{id:$id, js:$j}')" 60 | jq '.value'
+    ;;
+
+  wait)
+    parse "$@"
+    sel="" text="" timeout=15
+    set -- ${rest[@]+"${rest[@]}"}
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --selector) need $# "$1"; sel="$2"; shift 2 ;;
+        --text) need $# "$1"; text="$2"; shift 2 ;;
+        --timeout) need $# "$1"; timeout="$2"; shift 2 ;;
+        *) die "unknown argument: $1" ;;
+      esac
+    done
+    api /wait "$(jq -nc --arg id "$block" --arg s "$sel" --arg t "$text" --argjson to "$timeout" \
+      '{id:$id, selector:$s, text:$t, timeout:$to}')" $((timeout + 5)) | print_info
+    ;;
+
+  screenshot|shot)
+    parse "$@"
+    body="$(target)"
+    if [ ${#rest[@]} -ge 1 ]; then
+      dir="$(cd "$(dirname "${rest[0]}")" && pwd -P)" || die "no such directory: $(dirname "${rest[0]}")"
+      body="$(jq -nc --arg id "$block" --arg p "$dir/$(basename "${rest[0]}")" '{id:$id, path:$p}')"
+    fi
+    api /shot "$body" | jq -r .path
+    ;;
+
+  cdp)
+    parse "$@"
+    if [ ${#rest[@]} -ge 1 ]; then
+      method="${rest[0]}"
+      params="${rest[1]:-{\}}"
+      api /cdp "$(jq -nc --arg id "$block" --arg m "$method" --argjson p "$params" '{id:$id, method:$m, params:$p}')" | jq .
+    else
+      api /cdp "$(target)" | jq .
+    fi
+    ;;
+
+  *)
+    die "unknown command \"$cmd\". Run 'rexchrome --help'."
+    ;;
+esac

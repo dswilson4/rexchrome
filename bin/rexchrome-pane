@@ -1,0 +1,85 @@
+#!/bin/bash
+# Holds a Rex pane for a RexChrome native Chromium (CEF) browser panel.
+set -u
+PATH="$PATH:/usr/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+url="${1:-}"
+cfg="$HOME/.rexchrome/config.json"
+port="${REXCHROME_PORT:-$(jq -r '.port // 18803' "$cfg" 2>/dev/null || echo 18803)}"
+id="${REX_BLOCK:?rexchrome-pane must run inside a Rex pane}"
+session="${REX_SESSION:?rexchrome-pane must run inside a Rex pane}"
+focus="${REXCHROME_FOCUS:-false}"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+
+command -v jq >/dev/null 2>&1 || { printf '  rexchrome needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
+
+post() {
+  curl -s -m "${3:-3}" -X POST "http://127.0.0.1:$port$1" -H 'content-type: application/json' \
+    -H "x-rexchrome-token: $(cat "$HOME/.rexchrome/token" 2>/dev/null)" -d "$2"
+}
+
+shown=""
+show() {
+  [ "$1" = "$shown" ] && return
+  shown="$1"
+  printf '\033[?25l\033[2J\033[H\033[2m  %s\033[0m\n' "$1"
+}
+
+app_path() {
+  if [ -n "${REXCHROME_APP:-}" ]; then echo "$REXCHROME_APP"; return; fi
+  case "$here" in
+    */RexChrome.app/Contents/Resources)
+      [ -d "${here%/Contents/Resources}" ] && { echo "${here%/Contents/Resources}"; return; } ;;
+  esac
+  for a in "$here/../build/RexChrome.app" "$HOME/Applications/RexChrome.app" "/Applications/RexChrome.app"; do
+    [ -d "$a" ] && { echo "$a"; return; }
+  done
+}
+
+ensure_app() {
+  post /health '{}' 1 >/dev/null && return 0
+  local app; app="$(app_path)"
+  [ -n "$app" ] || return 2
+  show "rexchrome · starting RexChrome (CEF)…"
+  open -g "$app"
+  for _ in $(seq 1 80); do post /health '{}' 1 >/dev/null && return 0; sleep 0.1; done
+  show "rexchrome · RexChrome didn't start. Run: rexchrome doctor"
+  return 1
+}
+
+register() {
+  local out
+  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --argjson f "$focus" \
+    '{id:$id, session:$s, url:$u, focus:$f}')")"
+  if jq -e '.id' >/dev/null 2>&1 <<<"$out"; then
+    show "rexchrome (chromium) · ${url:-blank}"
+  else
+    show "rexchrome · couldn't register: $(jq -r '.error // "no answer"' <<<"$out" 2>/dev/null)"
+  fi
+}
+
+connect() {
+  ensure_app
+  case $? in
+    0) register ;;
+    2) show "rexchrome · RexChrome.app isn't built/installed. Run make build"; missing=$((missing + 1)) ;;
+  esac
+}
+
+cleanup() { post /close "$(jq -nc --arg id "$id" '{id:$id}')" 1 >/dev/null; exit 0; }
+trap cleanup EXIT HUP INT TERM
+
+missing=0
+show "rexchrome (chromium) · ${url:-blank}"
+connect
+focus=false
+
+while [ "$missing" -lt 30 ]; do
+  sleep 2 & wait $!
+  info="$(post /info "$(jq -nc --arg id "$id" '{id:$id}')" 2)"
+  if cur="$(jq -er '.url // empty' <<<"$info" 2>/dev/null)"; then
+    url="$cur"; missing=0
+    show "rexchrome (chromium) · $url"
+  elif ! jq -e '.id' <<<"$info" >/dev/null 2>&1; then
+    connect
+  fi
+done
