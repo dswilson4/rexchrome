@@ -15,7 +15,7 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
   var allSurfaces: [PaneSurface] { Array(panels.values) }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    try? FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
+    Config.ensurePrivateDir(Config.dir)
     _ = Auth.token
     Rex.checkVersion()
     if let e = config.configError { log(e) }
@@ -208,12 +208,24 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       if let p = panels[id] { return ok(p.info()) }
       let url = input["url"] as? String ?? ""
       let engine = BrowserEngine.parse(input["engine"] as? String)
-      let profile = (input["profile"] as? String) ?? "default"
+      let requestedAutomate = (input["automate"] as? Bool) ?? config.defaultAutomate
+      let profile = Config.resolveRegistrationProfile(
+        rawProfile: (input["profile"] as? String) ?? "default",
+        defaultAutomate: config.defaultAutomate,
+        requestedAutomate: requestedAutomate
+      )
       let policy = PanePolicy.parse(input["policy"] as? String)
       guard let backend = makeBackend(engine: engine, profile: profile, initialURL: url) else {
         return fail("failed to initialize \(engine.rawValue) backend")
       }
-      let p = BrowserPanel(id: id, session: session, backend: backend, initialURL: url, policy: policy)
+      let p = BrowserPanel(
+        id: id,
+        session: session,
+        backend: backend,
+        initialURL: url,
+        policy: policy,
+        automationAllowed: requestedAutomate
+      )
       p.onOpenURLInNewPane = { [weak self, weak p] newURL in
         guard let self, let p else { return }
         self.openPane(beside: p.id, session: p.session, url: newURL, engine: p.backend.engine, profile: p.backend.profile)
@@ -224,7 +236,7 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       panels[id] = p
       tracker.bumpActivity(seconds: 2.0)
       tracker.refresh(session)
-      log("pane \(id.suffix(6)) registered (engine=\(engine.rawValue), profile=\(backend.profile), policy=\(policy.rawValue), url=\(url.isEmpty ? "blank" : url))")
+      log("pane \(id.suffix(6)) registered (engine=\(engine.rawValue), profile=\(backend.profile), policy=\(policy.rawValue), automatable=\(requestedAutomate), url=\(Config.redactURLForLog(url)))")
       if input["focus"] as? Bool == true {
         p.focusURLWhenShown = url.isEmpty
         self.focus(p)
@@ -242,6 +254,12 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
 
     guard let p = resolve(input["id"]) else {
       return fail(panels.isEmpty ? "no browser panes; open one with `rexchrome open URL`" : "no single pane matches \(input["id"] ?? "")")
+    }
+
+    if !["/info", "/focus", "/loaded"].contains(route), !p.automationAllowed {
+      return reply(403, [
+        "error": "pane \(p.id.suffix(6)) is locked against automation; click the lock icon in its toolbar to unlock it, or open a separate pane with `rexchrome open --automate`"
+      ])
     }
     if route != "/info" { p.lastActive = Date() }
 

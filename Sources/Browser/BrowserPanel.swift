@@ -16,6 +16,7 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
   let forwardButton = NSButton()
   let reloadButton = NSButton()
   let muteButton = NSButton()
+  let automationButton = NSButton()
   let engineBadge = NSTextField(labelWithString: "")
   let downloadBadge = NSTextField(labelWithString: "")
   let devtoolsButton = NSButton()
@@ -42,6 +43,7 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
   var closed = false
 
   var policy: PanePolicy
+  var automationAllowed: Bool
   var suspendedURL: String?
   var isFrozen = false
   private var suspendWork: DispatchWorkItem?
@@ -52,11 +54,12 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
   static let barHeight: CGFloat = 30
   static let findBarHeight: CGFloat = 28
 
-  init(id: String, session: String, backend: BrowserBackend, initialURL: String, policy: PanePolicy = .keepAlive) {
+  init(id: String, session: String, backend: BrowserBackend, initialURL: String, policy: PanePolicy = .keepAlive, automationAllowed: Bool = false) {
     self.id = id
     self.session = session
     self.backend = backend
     self.policy = policy
+    self.automationAllowed = automationAllowed
     let overlay = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
                                 styleMask: [.borderless], backing: .buffered, defer: false)
     self.window = overlay
@@ -80,6 +83,7 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
       (backButton, "chevron.left", "Back", #selector(goBack)),
       (forwardButton, "chevron.right", "Forward", #selector(goForward)),
       (reloadButton, "arrow.clockwise", "Reload", #selector(reload)),
+      (automationButton, "lock.fill", "Agent access locked - click to unlock automation for this pane", #selector(toggleAutomation)),
       (muteButton, "speaker.wave.2", "Mute / Unmute Audio", #selector(toggleMute)),
       (devtoolsButton, "wrench.and.screwdriver", "DevTools (Opt-Cmd-I)", #selector(openDevTools)),
     ] {
@@ -247,7 +251,7 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
     if let blank = URL(string: "about:blank") {
       backend.load(blank)
     }
-    log("pane \(id.suffix(6)) suspended (\(cur))")
+    log("pane \(id.suffix(6)) suspended (\(Config.redactURLForLog(cur)))")
     return true
   }
 
@@ -260,7 +264,7 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
       return false
     }
     suspendedURL = nil
-    log("pane \(id.suffix(6)) resuming (\(saved))")
+    log("pane \(id.suffix(6)) resuming (\(Config.redactURLForLog(saved)))")
     load(saved, done: done)
     return true
   }
@@ -282,6 +286,8 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
       muteButton.frame = NSRect(x: max(102, rightEdge - 24), y: 4, width: 24, height: 22)
       rightEdge -= 26
     }
+    automationButton.frame = NSRect(x: max(102, rightEdge - 24), y: 4, width: 24, height: 22)
+    rightEdge -= 26
     engineBadge.frame = NSRect(x: max(94, rightEdge - 30), y: 7, width: 30, height: 16)
     rightEdge -= 34
     if !downloadBadge.isHidden && b.width > 380 {
@@ -312,6 +318,14 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
     let muted = backend.isMuted
     muteButton.image = NSImage(systemSymbolName: muted ? "speaker.slash.fill" : "speaker.wave.2",
                                accessibilityDescription: muted ? "Unmute Audio" : "Mute Audio")
+    automationButton.image = NSImage(
+      systemSymbolName: automationAllowed ? "lock.open.fill" : "lock.fill",
+      accessibilityDescription: automationAllowed ? "Agent Access Unlocked" : "Agent Access Locked"
+    )
+    automationButton.contentTintColor = (automationAllowed && !config.defaultAutomate) ? .systemOrange : .secondaryLabelColor
+    automationButton.toolTip = automationAllowed
+      ? "Agent access unlocked - click to lock this pane against CLI/agent automation"
+      : "Agent access locked - click to allow CLI/agent automation on this pane"
     if window.firstResponder != urlField.currentEditor() {
       urlField.stringValue = backend.currentURL
     }
@@ -332,6 +346,7 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
       "engine": backend.engine.apiName,
       "profile": backend.profile,
       "policy": policy.rawValue,
+      "automatable": automationAllowed,
       "suspended": suspendedURL != nil,
       "suspended_url": orNull(suspendedURL),
       "throttled": isFrozen,
@@ -390,6 +405,11 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
   @objc func toggleMute() {
     backend.setMuted(!backend.isMuted)
     updateChrome()
+  }
+  @objc func toggleAutomation() {
+    automationAllowed.toggle()
+    updateChrome()
+    log("pane \(id.suffix(6)) automation=\(automationAllowed ? "unlocked" : "locked")")
   }
   @objc func submitURL() {
     load(urlField.stringValue)

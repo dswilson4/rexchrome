@@ -37,6 +37,11 @@ void cef_bridge_prepare_application(void);
 // Registers the quit callback invoked on Cmd-Q / SIGINT / SIGTERM before CEF is initialized.
 void cef_bridge_set_quit_callback(CefBridgeQuitRequestedCallback on_quit_requested);
 
+// Configures optional CEF security policies before cef_bridge_init().
+void cef_bridge_configure_security(bool use_keychain,
+                                   bool persist_session_cookies,
+                                   bool prompt_downloads);
+
 // Lazily loads Chromium Embedded Framework from Contents/Frameworks and initializes CEF.
 // - remote_debugging_port <= 0 disables TCP CDP (in-process CDP still works).
 //   When > 0, binds strictly to 127.0.0.1.
