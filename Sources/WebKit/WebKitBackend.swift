@@ -28,8 +28,8 @@ final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUID
   static var namedStores: [String: WKWebsiteDataStore] = [:]
 
   static func store(forProfile raw: String) -> (String, WKWebsiteDataStore) {
-    let clean = raw.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }
-    if clean.isEmpty || clean == "default" || clean == "." || clean == ".." {
+    let clean = Config.sanitizeProfile(raw)
+    if clean == "default" {
       return ("default", defaultStore)
     }
     if let existing = namedStores[clean] { return (clean, existing) }

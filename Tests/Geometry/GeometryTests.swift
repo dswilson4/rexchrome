@@ -135,6 +135,65 @@ func testAppKitYFlip() {
   assertEq(frame.height, 400 - 101, "AppKit height = y1 - y0")
 }
 
+func testSanitizeProfile() {
+  assertEq(Config.sanitizeProfile(""), "default", "empty profile maps to default")
+  assertEq(Config.sanitizeProfile("."), "default", "dot profile maps to default")
+  assertEq(Config.sanitizeProfile(".."), "default", "dotdot profile maps to default")
+  assertEq(Config.sanitizeProfile("   "), "default", "whitespace profile maps to default")
+  assertEq(Config.sanitizeProfile("default/"), "default", "default with slash maps to default")
+  assertEq(Config.sanitizeProfile("tenant-a_1.2"), "tenant-a_1.2", "valid named profile preserved")
+
+  // Locked-by-default isolation prevents --automate from attaching to human profiles
+  assertEq(
+    Config.resolveRegistrationProfile(rawProfile: "default", defaultAutomate: false, requestedAutomate: true),
+    "agent",
+    "default_automate=false isolates default to agent"
+  )
+  assertEq(
+    Config.resolveRegistrationProfile(rawProfile: "..", defaultAutomate: false, requestedAutomate: true),
+    "agent",
+    "default_automate=false isolates dotdot to agent"
+  )
+  assertEq(
+    Config.resolveRegistrationProfile(rawProfile: "work", defaultAutomate: false, requestedAutomate: true),
+    "agent-work",
+    "default_automate=false prefixes named profile under agent-"
+  )
+  assertEq(
+    Config.resolveRegistrationProfile(rawProfile: "agent-ci", defaultAutomate: false, requestedAutomate: true),
+    "agent-ci",
+    "default_automate=false preserves existing agent- prefix"
+  )
+  assertEq(
+    Config.resolveRegistrationProfile(rawProfile: "work", defaultAutomate: false, requestedAutomate: false),
+    "work",
+    "locked human pane keeps requested named profile"
+  )
+  assertEq(
+    Config.resolveRegistrationProfile(rawProfile: "work", defaultAutomate: true, requestedAutomate: true),
+    "work",
+    "default_automate=true keeps named profile unchanged"
+  )
+}
+
+func testRedactURLForLog() {
+  assertEq(Config.redactURLForLog(""), "blank", "empty url logs blank")
+  assertEq(
+    Config.redactURLForLog("https://user:secret@accounts.google.com/oauth?code=123#frag"),
+    "https://accounts.google.com/oauth",
+    "strips credentials, query, and fragment"
+  )
+  assertEq(Config.redactURLForLog("data:text/html,<h1>secret</h1>"), "data:<redacted>", "redacts data urls")
+  assertEq(
+    Config.redactURLForLog("view-source:https://user:pass@example.com/a?secret=1#frag"),
+    "view-source:<redacted>",
+    "redacts view-source urls"
+  )
+  assertEq(Config.redactURLForLog("javascript:alert('secret')"), "javascript:<redacted>", "redacts javascript urls")
+  assertEq(Config.redactURLForLog("about:blank"), "about:blank", "preserves about urls")
+  assertEq(Config.redactURLForLog("not a valid url"), "<invalid-url>", "fails closed on unparseable url")
+}
+
 @main
 struct GeometryTests {
   static func main() {
@@ -143,6 +202,8 @@ struct GeometryTests {
     testFloatingInsetAndRadius()
     testPlacementZoomedAndMinimized()
     testAppKitYFlip()
+    testSanitizeProfile()
+    testRedactURLForLog()
 
     print("GeometryTests: \(passed) passed, \(failed) failed")
     exit(failed == 0 ? 0 : 1)

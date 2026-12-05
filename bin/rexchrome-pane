@@ -12,6 +12,7 @@ focus="${REXCHROME_FOCUS:-false}"
 engine="${REXCHROME_ENGINE:-chromium}"
 profile="${REXCHROME_PROFILE:-default}"
 policy="${REXCHROME_POLICY:-}"
+automate="${REXCHROME_AUTOMATE:-}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 command -v jq >/dev/null 2>&1 || { printf '  rexchrome needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
@@ -45,9 +46,15 @@ ensure_app() {
   [ -n "$app" ] || return 2
   show "rexchrome · starting RexChrome (CEF)…"
   if [ -n "${REXCHROME_DIR:-}" ]; then
-    REXCHROME_DIR="$state_dir" REXCHROME_PORT="$port" "$app/Contents/MacOS/RexChrome" >/dev/null 2>&1 &
+    REXCHROME_DIR="$state_dir" REXCHROME_PORT="$port" REXCHROME_CDP_PORT="${REXCHROME_CDP_PORT:-}" \
+      "$app/Contents/MacOS/RexChrome" >/dev/null 2>&1 &
   else
-    open -g "$app"
+    local open_args=(-g)
+    local var
+    for var in REX_BIN REXCHROME_PORT REXCHROME_CDP_PORT REXCHROME_ENGINE REXCHROME_POLICY REXCHROME_DEFAULT_AUTOMATE REXCHROME_PROMPT_DOWNLOADS REXCHROME_PERSIST_SESSION_COOKIES REXCHROME_USE_KEYCHAIN; do
+      [ -n "${!var:-}" ] && open_args+=(--env "$var=${!var}")
+    done
+    open "${open_args[@]}" "$app"
   fi
   for _ in $(seq 1 80); do post /health '{}' 1 >/dev/null && return 0; sleep 0.1; done
   show "rexchrome · RexChrome didn't start. Run: rexchrome doctor"
@@ -55,9 +62,13 @@ ensure_app() {
 }
 
 register() {
-  local out
-  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --arg e "$engine" --arg p "$profile" --arg pol "$policy" --argjson f "$focus" \
-    '{id:$id, session:$s, url:$u, engine:$e, profile:$p, focus:$f} + (if $pol != "" then {policy:$pol} else {} end)')")"
+  local out auto_norm=""
+  case "$(printf '%s' "$automate" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes) auto_norm="true" ;;
+    0|false|no) auto_norm="false" ;;
+  esac
+  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --arg e "$engine" --arg p "$profile" --arg pol "$policy" --arg a "$auto_norm" --argjson f "$focus" \
+    '{id:$id, session:$s, url:$u, engine:$e, profile:$p, focus:$f} + (if $pol != "" then {policy:$pol} else {} end) + (if $a == "true" then {automate:true} elif $a == "false" then {automate:false} else {} end)')")"
   if jq -e '.id' >/dev/null 2>&1 <<<"$out"; then
     show "rexchrome ($engine) · ${url:-blank}"
   else

@@ -8,6 +8,10 @@ struct Config {
   var cdpPort = 0  // Opt-in only; bound strictly to 127.0.0.1 when > 0
   var defaultEngine = "chromium"  // "chromium" or "webkit"
   var defaultPolicy = "keep-alive"  // "keep-alive", "throttle", or "suspend"
+  var defaultAutomate = true
+  var promptDownloads = false
+  var persistSessionCookies = true
+  var useKeychain = false
   var suspendAfterSeconds: Double = 60.0
   var searchURL = "https://www.google.com/search?q=%s"
   var rexBin = ""
@@ -20,6 +24,57 @@ struct Config {
     return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexchrome")
   }()
   static let profileDir = dir.appendingPathComponent("profile")
+
+  static func sanitizeProfile(_ raw: String) -> String {
+    let clean = String(raw.filter { c in
+      c.isASCII && (c.isLetter || c.isNumber || c == "-" || c == "_" || c == ".")
+    })
+    if clean.isEmpty || clean == "." || clean == ".." || clean == "default" {
+      return "default"
+    }
+    return clean
+  }
+
+  static func resolveRegistrationProfile(
+    rawProfile: String,
+    defaultAutomate: Bool,
+    requestedAutomate: Bool
+  ) -> String {
+    let sanitized = sanitizeProfile(rawProfile)
+    guard !defaultAutomate && requestedAutomate else { return sanitized }
+    if sanitized == "default" || sanitized == "agent" { return "agent" }
+    return sanitized.hasPrefix("agent-") ? sanitized : "agent-\(sanitized)"
+  }
+
+  static func redactURLForLog(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "blank" }
+    guard var comps = URLComponents(string: trimmed),
+          let scheme = comps.scheme?.lowercased(), !scheme.isEmpty else {
+      return "<invalid-url>"
+    }
+    guard ["http", "https", "file", "about"].contains(scheme) else {
+      return "\(scheme):<redacted>"
+    }
+    comps.user = nil
+    comps.password = nil
+    comps.query = nil
+    comps.fragment = nil
+    return comps.string ?? "<invalid-url>"
+  }
+
+  static func ensurePrivateDir(_ url: URL) {
+    let fm = FileManager.default
+    try? fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+  }
+
+  private static func parseBoolEnv(_ env: [String: String], _ key: String) -> Bool? {
+    guard let v = env[key]?.lowercased() else { return nil }
+    if ["1", "true", "yes"].contains(v) { return true }
+    if ["0", "false", "no"].contains(v) { return false }
+    return nil
+  }
 
   static func findRex() -> String {
     let fm = FileManager.default
@@ -51,6 +106,10 @@ struct Config {
         if let pol = o["default_policy"] as? String, ["keep-alive", "throttle", "suspend"].contains(pol.lowercased()) {
           c.defaultPolicy = pol.lowercased()
         }
+        if let da = o["default_automate"] as? Bool { c.defaultAutomate = da }
+        if let pd = o["prompt_downloads"] as? Bool { c.promptDownloads = pd }
+        if let psc = o["persist_session_cookies"] as? Bool { c.persistSessionCookies = psc }
+        if let uk = o["use_keychain"] as? Bool { c.useKeychain = uk }
         if let sa = o["suspend_after"] as? NSNumber, sa.doubleValue >= 5 {
           c.suspendAfterSeconds = sa.doubleValue
         }
@@ -74,6 +133,10 @@ struct Config {
     if let pol = env["REXCHROME_POLICY"]?.lowercased(), ["keep-alive", "throttle", "suspend"].contains(pol) {
       c.defaultPolicy = pol
     }
+    if let v = parseBoolEnv(env, "REXCHROME_DEFAULT_AUTOMATE") { c.defaultAutomate = v }
+    if let v = parseBoolEnv(env, "REXCHROME_PROMPT_DOWNLOADS") { c.promptDownloads = v }
+    if let v = parseBoolEnv(env, "REXCHROME_PERSIST_SESSION_COOKIES") { c.persistSessionCookies = v }
+    if let v = parseBoolEnv(env, "REXCHROME_USE_KEYCHAIN") { c.useKeychain = v }
     return c
   }
 }
@@ -85,7 +148,7 @@ enum Auth {
 
   static let token: String = {
     let fm = FileManager.default
-    try? fm.createDirectory(at: Config.dir, withIntermediateDirectories: true)
+    Config.ensurePrivateDir(Config.dir)
     if let t = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), t.count >= 32 {
       try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
       return t
@@ -113,9 +176,12 @@ func log(_ s: String) {
   let line = "[rexchrome] \(s)\n"
   let data = Data(line.utf8)
   FileHandle.standardError.write(data)
-  try? FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
-  if !FileManager.default.fileExists(atPath: logFileURL.path) {
-    FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+  let fm = FileManager.default
+  Config.ensurePrivateDir(Config.dir)
+  if !fm.fileExists(atPath: logFileURL.path) {
+    fm.createFile(atPath: logFileURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+  } else {
+    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFileURL.path)
   }
   if let fh = try? FileHandle(forWritingTo: logFileURL) {
     fh.seekToEndOfFile()

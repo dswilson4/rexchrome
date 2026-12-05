@@ -5,6 +5,7 @@ CMAKE_DIR := build/cmake
 CEF_FRAMEWORK := third_party/cef/current/Release/Chromium Embedded Framework.framework
 ARCH := $(shell uname -m)
 NCPU := $(shell sysctl -n hw.ncpu)
+CODESIGN_IDENTITY ?= -
 
 SWIFT_SOURCES := \
 	Sources/Core/Config.swift \
@@ -63,7 +64,7 @@ $(APP): $(SWIFT_SOURCES) Sources/RexChrome/Info.plist Sources/Chromium/CEFBridge
 	fi
 	rm -rf "$(APP)/Contents/Frameworks/RexChrome Helper"*.app
 	cp -R $(CMAKE_DIR)/rexchrome_helpers/RexChrome\ Helper*.app "$(APP)/Contents/Frameworks/"
-	codesign --force --sign - --deep "$(APP)"
+	codesign --force --sign "$(CODESIGN_IDENTITY)" --deep "$(APP)"
 	touch $(APP)
 	@echo "Built $(APP)"
 
@@ -79,9 +80,10 @@ test:
 REX_CONFIG_DIR ?= $(HOME)/.config/rex
 
 install: build
-	-pkill -x RexChrome
 	mkdir -p "$(APPDIR)" "$(PREFIX)/bin" "$(REX_CONFIG_DIR)/rexchrome"
-	rm -rf "$(APPDIR)/RexChrome.app" && cp -R "$(APP)" "$(APPDIR)/"
+	rm -rf "$(APPDIR)/.RexChrome.app.new" && cp -R "$(APP)" "$(APPDIR)/.RexChrome.app.new"
+	-pkill -x RexChrome
+	rm -rf "$(APPDIR)/RexChrome.app" && mv "$(APPDIR)/.RexChrome.app.new" "$(APPDIR)/RexChrome.app"
 	ln -sf "$(APPDIR)/RexChrome.app/Contents/Resources/rexchrome" "$(PREFIX)/bin/rexchrome"
 	sed "s|@APPDIR@|$(APPDIR)|g" lua/init.lua > "$(REX_CONFIG_DIR)/rexchrome/init.lua"
 	@echo "Installed $(APPDIR)/RexChrome.app, $(PREFIX)/bin/rexchrome, and $(REX_CONFIG_DIR)/rexchrome/init.lua"

@@ -41,7 +41,7 @@ cd rexchrome
 ./install.sh
 ```
 
-`./install.sh` checks prerequisites (`cmake`, `jq`, `swiftc`, `rex`), downloads & SHA-1 verifies the pinned CEF 158 arm64 SDK (~134 MB), runs the 30 geometry unit tests, builds `RexChrome.app`, and installs:
+`./install.sh` checks prerequisites (`cmake`, `jq`, `swiftc`, `rex`), downloads & SHA-1 verifies the pinned CEF 158 arm64 SDK (~134 MB), runs the geometry and config unit tests, builds `RexChrome.app`, and installs:
 - `~/Applications/RexChrome.app`
 - `~/.local/bin/rexchrome` (make sure `~/.local/bin` is on your `PATH`)
 - `~/.config/rex/rexchrome/init.lua`
@@ -61,7 +61,7 @@ Or run individual `Makefile` targets:
 
 ```sh
 make fetch-cef   # Download and SHA-1 verify the pinned CEF 158.0.7 arm64 minimal SDK (~134 MB)
-make test        # Run deterministic Rex layout geometry unit tests (30 checks)
+make test        # Run deterministic Rex layout geometry & config unit tests
 make build       # Build RexChrome.app (Swift host + Obj-C++ CEF bridge + 5 sandboxed helper bundles)
 make install     # Install ~/Applications/RexChrome.app, ~/.local/bin/rexchrome, ~/.config/rex/rexchrome/init.lua
 ```
@@ -144,12 +144,16 @@ All fields are optional:
   "cdp_port": 9229,
   "default_engine": "chromium",
   "default_policy": "keep-alive",
+  "default_automate": true,
+  "prompt_downloads": false,
+  "persist_session_cookies": true,
+  "use_keychain": false,
   "suspend_after": 60,
   "search_url": "https://www.google.com/search?q=%s"
 }
 ```
 
-Override state location for isolated tests/sessions via `REXCHROME_DIR=/path/to/dir` and `REXCHROME_PORT=<port>`. Local ad-hoc builds default to `--use-mock-keychain` to avoid macOS Login Keychain prompts on rebuilds; set `REXCHROME_USE_KEYCHAIN=1` to use the real macOS Keychain on Developer-ID-signed builds.
+Override state location for isolated tests/sessions via `REXCHROME_DIR=/path/to/dir` and `REXCHROME_PORT=<port>`. `use_keychain`, `persist_session_cookies`, and `prompt_downloads` apply to Chromium panes (local ad-hoc builds default to `--use-mock-keychain` to avoid Login Keychain prompts on rebuilds; set `"use_keychain": true` or `REXCHROME_USE_KEYCHAIN=1` on stably signed builds). Set `"default_automate": false` to lock new panes against CLI/agent automation until you click the lock icon in a pane's toolbar (or open an isolated pane with `rexchrome open --automate`, which maps `default` to `agent` and prefixes any other profile as `agent-<name>` so CLI calls cannot attach to logged-in human profiles). Keep `cdp_port` unset when relying on per-pane lock, since localhost TCP CDP exposes all Chromium targets.
 
 ### Shortcuts inside a pane
 

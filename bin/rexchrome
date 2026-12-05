@@ -15,7 +15,7 @@ Usage:
   rexchrome [command] [flags]
 
 Panes:
-  open        Open a browser pane (--engine chromium|webkit, --profile NAME, --policy keep-alive|throttle|suspend)
+  open        Open a browser pane (--engine chromium|webkit, --profile NAME, --policy keep-alive|throttle|suspend, --automate, --lock)
   ls, list    List open panes
   focus       Give a pane keyboard focus
   close       Close a pane
@@ -81,10 +81,13 @@ ensure_app() {
   if [ -n "${REXCHROME_DIR:-}" ]; then
     REXCHROME_DIR="$state_dir" REXCHROME_PORT="$port" REXCHROME_CDP_PORT="${REXCHROME_CDP_PORT:-}" \
       "$app/Contents/MacOS/RexChrome" >/dev/null 2>&1 &
-  elif [ -n "${REXCHROME_CDP_PORT:-}" ]; then
-    open -g --env "REXCHROME_CDP_PORT=$REXCHROME_CDP_PORT" "$app"
   else
-    open -g "$app"
+    local open_args=(-g)
+    local var
+    for var in REX_BIN REXCHROME_PORT REXCHROME_CDP_PORT REXCHROME_ENGINE REXCHROME_POLICY REXCHROME_DEFAULT_AUTOMATE REXCHROME_PROMPT_DOWNLOADS REXCHROME_PERSIST_SESSION_COOKIES REXCHROME_USE_KEYCHAIN; do
+      [ -n "${!var:-}" ] && open_args+=(--env "$var=${!var}")
+    done
+    open "${open_args[@]}" "$app"
   fi
   for _ in $(seq 1 80); do raw /health >/dev/null 2>&1 && return 0; sleep 0.1; done
   die "RexChrome.app didn't start on 127.0.0.1:$port."
@@ -116,7 +119,7 @@ parse() {
 
 target() { jq -nc --arg id "$block" '{id:$id}'; }
 need() { [ "$1" -ge 2 ] || die "flag needs an argument: $2"; }
-pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [\(if .engine == "webkit" then "wk" else "cef" end)\(if (.profile // "default") != "default" then ":" + .profile else "" end)\(if .suspended then ":suspended" elif .throttled then ":throttled" else "" end)]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
+pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [\(if .engine == "webkit" then "wk" else "cef" end)\(if (.profile // "default") != "default" then ":" + .profile else "" end)\(if .automatable == false then ":locked" else "" end)\(if .suspended then ":suspended" elif .throttled then ":throttled" else "" end)]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
 print_info() { if [ "$json" = 1 ]; then jq .; else pane_line; fi; }
 
 cmd="${1:-help}"; shift || true
@@ -162,7 +165,7 @@ case "$cmd" in
     ;;
 
   open|new)
-    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1 engine="${REXCHROME_ENGINE:-chromium}" profile="${REXCHROME_PROFILE:-default}" policy="${REXCHROME_POLICY:-}"
+    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1 engine="${REXCHROME_ENGINE:-chromium}" profile="${REXCHROME_PROFILE:-default}" policy="${REXCHROME_POLICY:-}" automate="${REXCHROME_AUTOMATE:-}"
     while [ $# -gt 0 ]; do
       case "$1" in
         --split) need $# "$1"; split="$2"; shift 2 ;;
@@ -175,6 +178,8 @@ case "$cmd" in
         --profile=*) profile="${1#*=}"; shift ;;
         --policy) need $# "$1"; policy="$2"; shift 2 ;;
         --policy=*) policy="${1#*=}"; shift ;;
+        --automate) automate=true; shift ;;
+        --lock) automate=false; shift ;;
         -b|--block) need $# "$1"; anchor="$2"; shift 2 ;;
         -s|--session) need $# "$1"; session="$2"; shift 2 ;;
         --tab) tab=1; shift ;;
@@ -199,12 +204,12 @@ case "$cmd" in
     opts=(--shell=none --label "$engine" --json --focus="$focus")
     [ -n "$session" ] && opts+=(-s "$session")
     if [ "$tab" = 1 ]; then
-      res="$(rex run "${opts[@]}" -- env REXCHROME_DIR="${REXCHROME_DIR:-}" REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_POLICY="$policy" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+      res="$(rex run "${opts[@]}" -- env REXCHROME_DIR="${REXCHROME_DIR:-}" REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_POLICY="$policy" REXCHROME_AUTOMATE="$automate" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
     else
       opts+=(--split="$split")
       [ -n "$ratio" ] && opts+=(--ratio "$ratio")
       [ -n "$anchor" ] && opts+=(-b "$anchor")
-      res="$(rex split "${opts[@]}" -- env REXCHROME_DIR="${REXCHROME_DIR:-}" REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_POLICY="$policy" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+      res="$(rex split "${opts[@]}" -- env REXCHROME_DIR="${REXCHROME_DIR:-}" REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_POLICY="$policy" REXCHROME_AUTOMATE="$automate" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
     fi
     id="$(jq -r '.block_ids[0] // empty' <<<"$res" 2>/dev/null)"
     [ -n "$id" ] || die "Rex didn't open a pane: $res"

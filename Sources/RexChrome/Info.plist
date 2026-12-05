@@ -28,6 +28,14 @@
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>RexChrome uses Bluetooth for WebAuthn passkeys and security keys.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>RexChrome uses the camera when you allow a site to access it.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>RexChrome uses the microphone when you allow a site to access it.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>RexChrome connects to local development servers you open.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoads</key><true/>
