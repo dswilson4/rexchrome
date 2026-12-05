@@ -197,6 +197,9 @@ struct RuntimeState {
   dispatch_source_t heartbeat_timer = nil;
   std::string root_cache_path;
   int remote_debugging_port = 0;
+  bool use_keychain = false;
+  bool persist_session_cookies = true;
+  bool prompt_downloads = false;
   CefBridgeReadyCallback on_ready = nullptr;
   CefBridgeQuitRequestedCallback on_quit_requested = nullptr;
   int64_t next_handle = 1;
@@ -923,7 +926,7 @@ class PaneClient final : public CefClient,
   }
 
   // -------------------------------------------------------------------------
-  // CefDownloadHandler (auto-save to ~/Downloads)
+  // CefDownloadHandler (auto-save to ~/Downloads or prompt with Save dialog)
   // -------------------------------------------------------------------------
   bool OnBeforeDownload(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefDownloadItem> download_item,
@@ -934,10 +937,12 @@ class PaneClient final : public CefClient,
     CEF_REQUIRE_UI_THREAD();
     NSString* suggested = [NSString stringWithUTF8String:suggested_name.ToString().c_str()];
     NSString* dest = unique_download_path(suggested);
-    callback->Continue(dest.UTF8String, false);
-    auto it = state().panes.find(handle_);
-    if (it != state().panes.end() && it->second->callbacks.on_download) {
-      it->second->callbacks.on_download(handle_, dest.UTF8String, false, it->second->ctx);
+    callback->Continue(dest.UTF8String, state().prompt_downloads);
+    if (!state().prompt_downloads) {
+      auto it = state().panes.find(handle_);
+      if (it != state().panes.end() && it->second->callbacks.on_download) {
+        it->second->callbacks.on_download(handle_, dest.UTF8String, false, it->second->ctx);
+      }
     }
     return true;
   }
@@ -978,9 +983,14 @@ class PaneClient final : public CefClient,
       }
     };
 
-    bool is_loopback = origin.rfind("http://127.0.0.1", 0) == 0 ||
-                       origin.rfind("http://localhost", 0) == 0 ||
-                       origin.rfind("http://[::1]", 0) == 0;
+    CefURLParts origin_parts;
+    bool is_loopback = false;
+    if (CefParseURL(origin, origin_parts)) {
+      std::string scheme = CefString(&origin_parts.scheme).ToString();
+      std::string host = CefString(&origin_parts.host).ToString();
+      is_loopback = scheme == "http" &&
+                    (host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1");
+    }
     if (is_loopback && requested_permissions == CEF_PERMISSION_TYPE_CLIPBOARD) {
       notify("allow-loopback");
       callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);
@@ -1204,12 +1214,14 @@ CefRefPtr<CefRequestContext> request_context_for_profile(const std::string& raw_
   if (!st.root_cache_path.empty()) {
     std::string dir = st.root_cache_path + "/profiles/" + name;
     NSString* nsDir = [NSString stringWithUTF8String:dir.c_str()];
-    [[NSFileManager defaultManager] createDirectoryAtPath:nsDir
-                              withIntermediateDirectories:YES
-                                               attributes:nil
-                                                    error:nil];
+    NSFileManager* fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:nsDir
+        withIntermediateDirectories:YES
+                         attributes:@{NSFilePosixPermissions : @(0700)}
+                              error:nil];
+    [fm setAttributes:@{NSFilePosixPermissions : @(0700)} ofItemAtPath:nsDir error:nil];
     CefString(&ctx_settings.cache_path).FromString(dir);
-    ctx_settings.persist_session_cookies = 1;
+    ctx_settings.persist_session_cookies = state().persist_session_cookies ? 1 : 0;
   }
   CefRefPtr<CefRequestContext> ctx = CefRequestContext::CreateContext(ctx_settings, nullptr);
   st.profile_contexts[name] = ctx;
@@ -1258,11 +1270,10 @@ class RexChromeCefApp final : public CefApp, public CefBrowserProcessHandler {
       command_line->AppendSwitchWithValue("remote-debugging-address", "127.0.0.1");
     }
     // Ad-hoc signed macOS builds change CDHash on every rebuild, causing macOS
-    // Login Keychain to repeatedly prompt for "Chromium Safe Storage" (and block
-    // the browser until dismissed). Default to Chromium's mock keychain unless
-    // explicitly opted into real Keychain storage via REXCHROME_USE_KEYCHAIN=1.
-    const char* use_keychain = getenv("REXCHROME_USE_KEYCHAIN");
-    if (!use_keychain || std::string(use_keychain) != "1") {
+    // Login Keychain to repeatedly prompt for "Chromium Safe Storage". Default
+    // to Chromium's mock keychain unless opted in via Config (use_keychain or
+    // REXCHROME_USE_KEYCHAIN=1).
+    if (!state().use_keychain) {
       command_line->AppendSwitch("use-mock-keychain");
     }
     command_line->AppendSwitch("disable-renderer-backgrounding");
@@ -1308,6 +1319,15 @@ void cef_bridge_set_quit_callback(CefBridgeQuitRequestedCallback on_quit_request
   state().on_quit_requested = on_quit_requested;
 }
 
+void cef_bridge_configure_security(bool use_keychain,
+                                   bool persist_session_cookies,
+                                   bool prompt_downloads) {
+  RuntimeState& st = state();
+  st.use_keychain = use_keychain;
+  st.persist_session_cookies = persist_session_cookies;
+  st.prompt_downloads = prompt_downloads;
+}
+
 int cef_bridge_init(int argc,
                     char* const* argv,
                     const char* root_cache_path,
@@ -1345,7 +1365,7 @@ int cef_bridge_init(int argc,
     st.root_cache_path = root_cache_path;
     CefString(&settings.root_cache_path).FromString(root_cache_path);
     CefString(&settings.cache_path).FromString(root_cache_path);
-    settings.persist_session_cookies = 1;
+    settings.persist_session_cookies = state().persist_session_cookies ? 1 : 0;
   }
   if (remote_debugging_port > 0) {
     settings.remote_debugging_port = remote_debugging_port;

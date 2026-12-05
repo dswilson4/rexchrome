@@ -14,7 +14,12 @@ final class ChromiumRuntime {
 
   func ensureInitialized() -> Bool {
     if isInitialized { return true }
-    try? FileManager.default.createDirectory(at: Config.profileDir, withIntermediateDirectories: true)
+    Config.ensurePrivateDir(Config.profileDir)
+    cef_bridge_configure_security(
+      config.useKeychain,
+      config.persistSessionCookies,
+      config.promptDownloads
+    )
     let ok = Config.profileDir.path.withCString { cachePath in
       cef_bridge_init(
         CommandLine.argc,
@@ -181,8 +186,7 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
 
   init?(initialURL: String, profile rawProfile: String = "default") {
     guard ChromiumRuntime.shared.ensureInitialized() else { return nil }
-    let cleanProfile = rawProfile.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }
-    self.profile = (cleanProfile.isEmpty || cleanProfile == "." || cleanProfile == "..") ? "default" : cleanProfile
+    self.profile = Config.sanitizeProfile(rawProfile)
     let normalized = BrowserPanel.normalize(initialURL)?.absoluteString ?? "about:blank"
     if !initialURL.isEmpty {
       currentURL = normalized
