@@ -14,6 +14,11 @@ Always capture the pane ID returned by `open` and pass `-b "$id"` on every follo
 
 ```sh
 id=$(rexchrome open --focus=false http://localhost:3000/)
+rexchrome ls
+rexchrome info -b "$id" --json
+rexchrome nav -b "$id" http://localhost:3000/settings
+rexchrome back -b "$id" && rexchrome forward -b "$id"
+rexchrome reload -b "$id" --hard
 rexchrome snapshot -b "$id"
 rexchrome click -b "$id" e3
 rexchrome type -b "$id" --clear --submit e1 'search query'
@@ -24,6 +29,7 @@ rexchrome screenshot -b "$id" --full-page /tmp/pane.png
 rexchrome pdf -b "$id" /tmp/pane.pdf
 rexchrome find -b "$id" 'search term'
 rexchrome mute -b "$id"
+rexchrome devtools -b "$id"            # or --close
 rexchrome console -b "$id" --errors
 rexchrome network -b "$id" --errors
 rexchrome close -b "$id"
@@ -54,7 +60,7 @@ When `"cdp_port"` is set in `~/.rexchrome/config.json` (or `REXCHROME_CDP_PORT=9
 rexchrome cdp -b "$id"   # prints deterministic target_id, http_url, and ws_url
 ```
 
-Connect Playwright with `chromium.connectOverCDP("http://127.0.0.1:9229")` and call `await browser.close()` when done (this detaches without closing the Rex pane).
+Connect Playwright with `chromium.connectOverCDP("http://127.0.0.1:9229")` and call `await browser.close()` when done (this detaches without closing the Rex pane). For `chrome-devtools-mcp`, pass `--browserUrl http://127.0.0.1:9229`.
 
 ## Control API
 

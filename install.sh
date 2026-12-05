@@ -51,12 +51,13 @@ case ":$PATH:" in
 esac
 
 INIT_LUA="$REX_CONFIG_DIR/init.lua"
-if [ -f "$INIT_LUA" ] && grep -q 'require("rexchrome")' "$INIT_LUA" 2>/dev/null; then
-  echo "==> Rex init.lua already loads rexchrome ($INIT_LUA)"
+if [ -f "$INIT_LUA" ] && grep -q 'rexchrome' "$INIT_LUA" 2>/dev/null; then
+  echo "==> Rex init.lua already references rexchrome ($INIT_LUA)"
 else
   echo ""
-  echo "To enable Ctrl-Shift-Cmd-B and command palette actions in Rex, add this line to $INIT_LUA:"
-  echo '  require("rexchrome").setup{}'
+  echo "To enable Ctrl-Shift-Cmd-B and command palette actions in Rex, add this to $INIT_LUA:"
+  echo '  local ok, rexchrome = pcall(require, "rexchrome")'
+  echo '  if ok then rexchrome.setup{} end'
   echo "Then run: rex config check && rex config reload"
 fi
 

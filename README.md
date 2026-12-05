@@ -36,11 +36,28 @@ Measured on an Apple M3 Pro (macOS 27.2) using `/usr/bin/footprint` across each 
 ## Build, test, install
 
 ```sh
-# One-command idempotent build, unit tests, and install into ~/Applications & ~/.local/bin
+git clone https://github.com/dswilson4/rexchrome.git
+cd rexchrome
 ./install.sh
 ```
 
-Or run steps individually:
+`./install.sh` checks prerequisites (`cmake`, `jq`, `swiftc`, `rex`), downloads & SHA-1 verifies the pinned CEF 158 arm64 SDK (~134 MB), runs the 30 geometry unit tests, builds `RexChrome.app`, and installs:
+- `~/Applications/RexChrome.app`
+- `~/.local/bin/rexchrome` (make sure `~/.local/bin` is on your `PATH`)
+- `~/.config/rex/rexchrome/init.lua`
+
+To enable Rex keybindings (`Ctrl-Shift-Cmd-B`) and command palette actions, add this `pcall`-guarded snippet to `~/.config/rex/init.lua` and reload Rex:
+
+```lua
+local ok, rexchrome = pcall(require, "rexchrome")
+if ok then rexchrome.setup{} end
+```
+
+```sh
+rex config check && rex config reload
+```
+
+Or run individual `Makefile` targets:
 
 ```sh
 make fetch-cef   # Download and SHA-1 verify the pinned CEF 158.0.7 arm64 minimal SDK (~134 MB)
@@ -49,7 +66,7 @@ make build       # Build RexChrome.app (Swift host + Obj-C++ CEF bridge + 5 sand
 make install     # Install ~/Applications/RexChrome.app, ~/.local/bin/rexchrome, ~/.config/rex/rexchrome/init.lua
 ```
 
-To run the full isolated end-to-end integration test suite (does not disturb an active `RexChrome.app` session):
+To run the full 20-check isolated end-to-end integration test suite (does not disturb an active `RexChrome.app` session):
 
 ```sh
 ./Tests/Integration/run_e2e.sh
@@ -58,8 +75,6 @@ To run the full isolated end-to-end integration test suite (does not disturb an 
 Release & maintenance helpers:
 - `./scripts/update-cef.sh` (`--apply` to bump the pinned CEF version & SHA-1 from Spotify's CEF CDN)
 - `./scripts/package-release.sh` (builds `dist/rexchrome-<version>-macos-arm64.tar.gz` + `.sha256`; supports optional `CODESIGN_IDENTITY` and `NOTARY_PROFILE` env vars for Developer ID signing & notarization)
-
-An optional Rex Lua plugin is provided at [lua/init.lua](lua/init.lua) (`ctrl+shift+cmd+b` by default so it does not collide with `rexweb`'s `shift+cmd+b`); `make install` does not edit `~/.config/rex/init.lua`.
 
 ## Use it
 
@@ -97,13 +112,16 @@ rexchrome skill
 rexchrome close -b "$id"
 ```
 
-### Attaching Playwright or `chrome-devtools` MCP
+### Using with any coding agent
 
-Start `RexChrome` with a localhost debugging port (bound strictly to `127.0.0.1`) via `REXCHROME_CDP_PORT=9229` or `"cdp_port": 9229` in `~/.rexchrome/config.json`:
+`rexchrome` is harness-agnostic — it works from any shell-capable agent (Claude Code, Codex, Antigravity, Gemini CLI, OpenCode, Pi, Cursor, or plain scripts) with zero custom plugins:
+
+- **CLI mode (zero setup):** tell your agent to run `rexchrome skill` (prints [AGENTS.md](AGENTS.md)) or reference `rexchrome` in your global/project instructions. All CLI commands work off-screen via in-process CDP without opening a TCP port.
+- **Playwright or `chrome-devtools` MCP mode (opt-in localhost TCP CDP):** set `"cdp_port": 9229` in `~/.rexchrome/config.json` (or launch with `REXCHROME_CDP_PORT=9229`). Chromium binds strictly to `127.0.0.1:9229`.
 
 ```sh
-REXCHROME_CDP_PORT=9229 ./bin/rexchrome open http://localhost:3000/
-./bin/rexchrome cdp -b "$id"   # returns deterministic target_id and ws_url
+REXCHROME_CDP_PORT=9229 rexchrome open http://localhost:3000/
+rexchrome cdp -b "$id"   # returns deterministic target_id, http_url, and ws_url
 ```
 
 ```js
@@ -113,6 +131,25 @@ const page = browser.contexts()[0].pages()[0];
 await page.getByRole('button', { name: 'Refresh' }).click();
 await browser.close(); // detaches without closing the Rex pane
 ```
+
+For `chrome-devtools-mcp`, point it at `--browserUrl http://127.0.0.1:9229`.
+
+### Configuration (`~/.rexchrome/config.json`)
+
+All fields are optional:
+
+```json
+{
+  "port": 18803,
+  "cdp_port": 9229,
+  "default_engine": "chromium",
+  "default_policy": "keep-alive",
+  "suspend_after": 60,
+  "search_url": "https://www.google.com/search?q=%s"
+}
+```
+
+Override state location for isolated tests/sessions via `REXCHROME_DIR=/path/to/dir` and `REXCHROME_PORT=<port>`. Local ad-hoc builds default to `--use-mock-keychain` to avoid macOS Login Keychain prompts on rebuilds; set `REXCHROME_USE_KEYCHAIN=1` to use the real macOS Keychain on Developer-ID-signed builds.
 
 ### Shortcuts inside a pane
 
