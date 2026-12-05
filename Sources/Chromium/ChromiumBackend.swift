@@ -54,6 +54,7 @@ final class ChromiumRuntime {
       guard let b = ChromiumRuntime.shared.backendsByHandle[handle] else { return }
       b.lastError = nil
       b.isLoading = false
+      b.handleLoadEnd()
       b.delegate?.backendDidFinishLoad(b)
     }
     cbs.on_load_error = { handle, _, errText, _, _ in
@@ -91,6 +92,7 @@ final class ChromiumRuntime {
       let reason = reasonPtr.map { String(cString: $0) } ?? "renderer terminated"
       let msg = "renderer terminated (status=\(status)): \(reason)"
       log("handle=\(handle) \(msg)")
+      b.handleRenderCrash()
       b.lastError = msg
       b.isLoading = false
       b.delegate?.backendDidFailLoad(b, error: msg)
@@ -98,12 +100,20 @@ final class ChromiumRuntime {
     cbs.on_download = { handle, pathPtr, complete, _ in
       let path = pathPtr.map { String(cString: $0) } ?? ""
       log("handle=\(handle) download \(complete ? "completed" : "started"): \(path)")
+      if let b = ChromiumRuntime.shared.backendsByHandle[handle] {
+        b.clearInflightRequests()
+        b.delegate?.backend(b, didDownload: path, complete: complete)
+      }
     }
     cbs.on_permission = { handle, originPtr, permPtr, decisionPtr, _ in
       let origin = originPtr.map { String(cString: $0) } ?? ""
       let perm = permPtr.map { String(cString: $0) } ?? ""
       let decision = decisionPtr.map { String(cString: $0) } ?? ""
       log("handle=\(handle) permission \(perm) for \(origin): \(decision)")
+    }
+    cbs.on_find_result = { handle, count, activeOrdinal, finalUpdate, _ in
+      guard let b = ChromiumRuntime.shared.backendsByHandle[handle] else { return }
+      b.delegate?.backend(b, didUpdateFind: Int(count), active: Int(activeOrdinal), final: finalUpdate)
     }
     cbs.on_cdp_event = { handle, methodPtr, paramsPtr, _ in
       guard let b = ChromiumRuntime.shared.backendsByHandle[handle], let methodPtr else { return }
@@ -131,11 +141,43 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
   var lastError: String?
   let supportsOffscreenInput = true
   var hasDevTools: Bool { cefHandle > 0 && cef_bridge_has_devtools(cefHandle) != 0 }
+  var isMuted: Bool { cefHandle > 0 && cef_bridge_is_audio_muted(cefHandle) != 0 }
 
   private var consoleBuffer: [[String: Any]] = []
   private var networkBuffer: [[String: Any]] = []
   private var pendingRequests: [String: [String: Any]] = [:]
+  private var inflightRequests: [String: Date] = [:]
+  private var needsTelemetryReenable = false
+  private(set) var lastNetworkActivity = Date.distantPast
   private let maxBufferSize = 200
+
+  var inflightRequestCount: Int {
+    let cutoff = Date().addingTimeInterval(-30)
+    inflightRequests = inflightRequests.filter { $0.value > cutoff }
+    return inflightRequests.count
+  }
+
+  func clearInflightRequests() {
+    inflightRequests.removeAll()
+  }
+
+  func handleRenderCrash() {
+    inflightRequests.removeAll()
+    needsTelemetryReenable = true
+  }
+
+  func handleLoadEnd() {
+    if needsTelemetryReenable {
+      needsTelemetryReenable = false
+      enableTelemetryDomains()
+    }
+  }
+
+  private func enableTelemetryDomains() {
+    sendCDP(method: "Runtime.enable") { _, _ in }
+    sendCDP(method: "Log.enable") { _, _ in }
+    sendCDP(method: "Network.enable") { _, _ in }
+  }
 
   init?(initialURL: String, profile rawProfile: String = "default") {
     guard ChromiumRuntime.shared.ensureInitialized() else { return nil }
@@ -165,9 +207,7 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
     let b = containerView.bounds
     cef_bridge_resize_browser(cefHandle, Int32(b.width), Int32(b.height))
     // Enable in-process CDP telemetry domains so `console` and `network` are always populated.
-    sendCDP(method: "Runtime.enable") { _, _ in }
-    sendCDP(method: "Log.enable") { _, _ in }
-    sendCDP(method: "Network.enable") { _, _ in }
+    enableTelemetryDomains()
   }
 
   func handleCDPEvent(method: String, paramsJSON: String) {
@@ -215,11 +255,18 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
     case "Network.requestWillBeSent":
       guard let rid = obj["requestId"] as? String,
             let req = obj["request"] as? [String: Any] else { return }
+      let reqType = (obj["type"] as? String) ?? ""
+      let reqURL = (req["url"] as? String) ?? ""
+      lastNetworkActivity = Date()
+      if (reqURL.hasPrefix("http://") || reqURL.hasPrefix("https://")),
+         reqType != "WebSocket", reqType != "EventSource" {
+        inflightRequests[rid] = lastNetworkActivity
+      }
       pendingRequests[rid] = [
         "ts": ts,
         "method": (req["method"] as? String) ?? "GET",
-        "url": (req["url"] as? String) ?? "",
-        "type": (obj["type"] as? String) ?? "",
+        "url": reqURL,
+        "type": reqType,
       ]
       if pendingRequests.count > maxBufferSize * 2 {
         pendingRequests.removeAll()
@@ -228,6 +275,7 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
     case "Network.responseReceived":
       guard let rid = obj["requestId"] as? String,
             let resp = obj["response"] as? [String: Any] else { return }
+      lastNetworkActivity = Date()
       var item = pendingRequests.removeValue(forKey: rid) ?? ["ts": ts, "method": "GET"]
       let status = (resp["status"] as? Int) ?? 0
       item["url"] = (resp["url"] as? String) ?? (item["url"] as? String ?? "")
@@ -237,8 +285,16 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
       if let mime = resp["mimeType"] as? String { item["mime"] = mime }
       appendNetwork(item)
 
+    case "Network.loadingFinished":
+      if let rid = obj["requestId"] as? String {
+        inflightRequests.removeValue(forKey: rid)
+      }
+      lastNetworkActivity = Date()
+
     case "Network.loadingFailed":
       guard let rid = obj["requestId"] as? String else { return }
+      inflightRequests.removeValue(forKey: rid)
+      lastNetworkActivity = Date()
       var item = pendingRequests.removeValue(forKey: rid) ?? ["ts": ts, "method": "GET", "url": ""]
       item["status"] = 0
       item["ok"] = false
@@ -302,6 +358,7 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
   func load(_ url: URL) {
     lastError = nil
     isLoading = true
+    inflightRequests.removeAll()
     cef_bridge_load_url(cefHandle, url.absoluteString)
   }
 
@@ -324,6 +381,15 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
         log("handle=\(self.cefHandle) Page.setWebLifecycleState(\(frozen ? "frozen" : "active")) failed: \(err["message"] ?? "unknown")")
       }
     }
+  }
+  func setMuted(_ muted: Bool) {
+    if cefHandle > 0 { cef_bridge_set_audio_muted(cefHandle, muted) }
+  }
+  func find(_ text: String, forward: Bool, findNext: Bool) {
+    if cefHandle > 0 { cef_bridge_find(cefHandle, text, forward, false, findNext) }
+  }
+  func stopFinding(clearSelection: Bool) {
+    if cefHandle > 0 { cef_bridge_stop_finding(cefHandle, clearSelection) }
   }
 
   func close() {
@@ -477,15 +543,34 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
     }
   }
 
-  func screenshot(path: String, _ done: @escaping ([String: Any]?, String?) -> Void) {
-    sendCDP(method: "Page.captureScreenshot", params: ["format": "png"]) { success, obj in
+  func screenshot(path: String, fullPage: Bool, _ done: @escaping ([String: Any]?, String?) -> Void) {
+    var params: [String: Any] = ["format": "png"]
+    if fullPage {
+      params["captureBeyondViewport"] = true
+    }
+    sendCDP(method: "Page.captureScreenshot", params: params) { success, obj in
       guard success, let b64 = obj["data"] as? String, let png = Data(base64Encoded: b64) else {
         done(nil, (obj["message"] as? String) ?? "Page.captureScreenshot failed")
         return
       }
       do {
         try png.write(to: URL(fileURLWithPath: path))
-        done(["path": path, "bytes": png.count], nil)
+        done(["path": path, "bytes": png.count, "full_page": fullPage], nil)
+      } catch {
+        done(nil, error.localizedDescription)
+      }
+    }
+  }
+
+  func printToPDF(path: String, _ done: @escaping ([String: Any]?, String?) -> Void) {
+    sendCDP(method: "Page.printToPDF", params: ["printBackground": true]) { success, obj in
+      guard success, let b64 = obj["data"] as? String, let pdf = Data(base64Encoded: b64) else {
+        done(nil, (obj["message"] as? String) ?? "Page.printToPDF failed")
+        return
+      }
+      do {
+        try pdf.write(to: URL(fileURLWithPath: path))
+        done(["path": path, "bytes": pdf.count], nil)
       } catch {
         done(nil, error.localizedDescription)
       }

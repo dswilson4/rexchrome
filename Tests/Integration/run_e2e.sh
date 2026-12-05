@@ -18,7 +18,9 @@ SESS_ID=""
 FIXTURE_PID=""
 HOST_PID=""
 TMP_PNG="$(mktemp /tmp/rexchrome-e2e-shot.XXXXXX).png"
-rm -f "$TMP_PNG"
+TMP_FULL_PNG="$(mktemp /tmp/rexchrome-e2e-fullshot.XXXXXX).png"
+TMP_PDF="$(mktemp /tmp/rexchrome-e2e-out.XXXXXX).pdf"
+rm -f "$TMP_PNG" "$TMP_FULL_PNG" "$TMP_PDF"
 DL_PREFIX="rexchrome-e2e-dl-$$"
 
 cleanup() {
@@ -33,7 +35,7 @@ cleanup() {
   if [ -n "$FIXTURE_PID" ]; then
     kill "$FIXTURE_PID" 2>/dev/null
   fi
-  rm -rf "$REXCHROME_DIR" "$TMP_PNG" "$HOME/Downloads/${DL_PREFIX}"*
+  rm -rf "$REXCHROME_DIR" "$TMP_PNG" "$TMP_FULL_PNG" "$TMP_PDF" "$HOME/Downloads/${DL_PREFIX}"*
 }
 trap cleanup EXIT
 
@@ -85,11 +87,33 @@ setTimeout(() => { throw new Error('e2e-uncaught'); }, 150);
 <button id="geo" onclick="navigator.geolocation.getCurrentPosition(()=>{window.__geo='ok'}, e=>{window.__geo='denied:'+e.code}); Notification.requestPermission().then(p=>{window.__notif=p});">Geo</button>
 <button id="clip" onclick="navigator.clipboard.writeText('clip-e2e').then(()=>navigator.clipboard.readText()).then(t=>{window.__clip='ok:'+t}).catch(e=>{window.__clip='err:'+e.name});">Clip</button>
 </body></html>""",
+    "/tall": """<!doctype html><html><head><title>Tall & Find</title></head><body style="margin:0;">
+<div style="height:2400px; padding:24px; background:linear-gradient(#111,#334);">
+  <p>First rexchrome-needle here</p>
+  <div style="height:1000px;"></div>
+  <p>Second rexchrome-needle here</p>
+  <div style="height:1000px;"></div>
+  <p>Third rexchrome-needle here</p>
+  <button id="slow-btn" onclick="fetch('/api/slow').then(r=>r.text()).then(t=>{document.getElementById('slow-out').textContent=t;});">Slow</button>
+  <div id="slow-out">pending</div>
+</div>
+</body></html>""",
 }
 
+import time as _time
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        if self.path == "/api/slow":
+            _time.sleep(0.6)
+            body = b"slow-done"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/download":
             body = b"rexchrome-download-payload\n"
             self.send_response(200)
@@ -294,7 +318,48 @@ if "$CLI" eval -b "$POL_ID" '1+1' >/dev/null 2>&1; then fail "eval succeeded on 
 [ "$("$CLI" eval -b "$POL_ID" 'document.title' | jq -r .)" = "Ticker" ] || fail "resume did not reload page"
 pass "Lifecycle policies (throttle gap=${GAP_FROZEN}ms, active=${GAP_ACTIVE}ms, suspend/resume)"
 
-echo "=== 15. Clean SIGTERM shutdown & 0 orphan helpers ==="
+echo "=== 15. Find-in-page (find, --next, --clear) ==="
+"$CLI" nav -b "$CEF_ID" "$BASE/tall" >/dev/null
+FIND1="$("$CLI" find -b "$CEF_ID" "rexchrome-needle")"
+[ "$(jq -r '.matches' <<<"$FIND1")" = "3" ] || fail "expected 3 find matches, got $FIND1"
+[ "$(jq -r '.active' <<<"$FIND1")" = "1" ] || fail "expected active match 1, got $FIND1"
+FIND2="$("$CLI" find -b "$CEF_ID" --next "rexchrome-needle")"
+[ "$(jq -r '.active' <<<"$FIND2")" = "2" ] || fail "expected active match 2 after --next, got $FIND2"
+FIND_CLR="$("$CLI" find -b "$CEF_ID" --clear)"
+[ "$(jq -r '.matches' <<<"$FIND_CLR")" = "0" ] || fail "expected 0 matches after --clear, got $FIND_CLR"
+pass "Find-in-page (3 matches, next -> 2, clear -> 0)"
+
+echo "=== 16. Audio mute/unmute & download metadata ==="
+MUTE_ON="$("$CLI" mute -b "$CEF_ID" --json)"
+[ "$(jq -r '.muted' <<<"$MUTE_ON")" = "true" ] || fail "mute failed: $MUTE_ON"
+MUTE_OFF="$("$CLI" unmute -b "$CEF_ID" --json)"
+[ "$(jq -r '.muted' <<<"$MUTE_OFF")" = "false" ] || fail "unmute failed: $MUTE_OFF"
+[[ "$(jq -r '.last_download' <<<"$MUTE_OFF")" == *"${DL_PREFIX}"* ]] || fail "last_download missing from info: $MUTE_OFF"
+pass "Audio mute/unmute toggle & last_download metadata"
+
+echo "=== 17. Full-page screenshot & PDF export ==="
+"$CLI" screenshot -b "$CEF_ID" "$TMP_PNG" >/dev/null
+"$CLI" screenshot -b "$CEF_ID" --full-page "$TMP_FULL_PNG" >/dev/null
+H_VIEW="$(sips -g pixelHeight "$TMP_PNG" | awk '/pixelHeight/{print $2}')"
+H_FULL="$(sips -g pixelHeight "$TMP_FULL_PNG" | awk '/pixelHeight/{print $2}')"
+[ "$H_FULL" -gt "$H_VIEW" ] || fail "expected full-page height ($H_FULL) > viewport height ($H_VIEW)"
+PDF_OUT="$("$CLI" pdf -b "$CEF_ID" "$TMP_PDF")"
+[ -s "$PDF_OUT" ] || fail "PDF export empty or missing"
+head -c 5 "$PDF_OUT" | grep -q '%PDF-' || fail "PDF header missing"
+pass "Full-page screenshot (${H_FULL}px > ${H_VIEW}px) & PDF export ($(wc -c < "$PDF_OUT" | tr -d ' ') bytes)"
+
+echo "=== 18. wait --network-idle ==="
+"$CLI" eval -b "$CEF_ID" 'document.getElementById("slow-btn").click()' >/dev/null
+T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
+"$CLI" wait -b "$CEF_ID" --network-idle 400 --timeout 10 >/dev/null
+T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
+ELAPSED="$((T1 - T0))"
+SLOW_OUT="$("$CLI" eval -b "$CEF_ID" 'document.getElementById("slow-out").textContent' | jq -r .)"
+[ "$SLOW_OUT" = "slow-done" ] || fail "expected slow-done after --network-idle, got $SLOW_OUT"
+[ "$ELAPSED" -ge 800 ] || fail "expected --network-idle elapsed >= 800ms, got ${ELAPSED}ms"
+pass "wait --network-idle waited ${ELAPSED}ms for slow XHR + quiet window"
+
+echo "=== 19. Clean SIGTERM shutdown & 0 orphan helpers ==="
 CHILD_PIDS_BEFORE="$(pgrep -P "$HOST_PID" || true)"
 kill -TERM "$HOST_PID"
 for _ in $(seq 1 40); do kill -0 "$HOST_PID" 2>/dev/null || break; sleep 0.1; done
@@ -308,9 +373,9 @@ HOST_PID=""
 [ "$ORPHANS" = "0" ] || fail "$ORPHANS orphan child process(es) survived SIGTERM"
 pass "Clean SIGTERM shutdown with 0 orphan helpers"
 
-echo "=== 16. Lua plugin syntax check ==="
+echo "=== 20. Lua plugin syntax check ==="
 rex config check >/dev/null
 pass "rex config check passed"
 
 echo ""
-echo "ALL 16 E2E INTEGRATION CHECKS PASSED!"
+echo "ALL 20 E2E INTEGRATION CHECKS PASSED!"

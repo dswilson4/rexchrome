@@ -1,0 +1,53 @@
+name: macOS arm64 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-test-package:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner & build tools
+        run: |
+          uname -m
+          swiftc --version
+          cmake --version
+          jq --version
+
+      - name: Cache pinned CEF binary distribution
+        uses: actions/cache@v4
+        with:
+          path: third_party/cef
+          key: cef-macos-arm64-${{ hashFiles('scripts/fetch-cef.sh') }}
+
+      - name: Fetch and verify CEF
+        run: make fetch-cef
+
+      - name: Run geometry unit tests
+        run: make test
+
+      - name: Build RexChrome.app and CefPoC.app
+        run: make build build-poc
+
+      - name: Smoke-test CefPoC standalone CDP & 0 orphan helpers
+        run: |
+          ./build/cmake/CefPoC.app/Contents/MacOS/CefPoC \
+            --url="data:text/html,<title>CI</title><h1>OK</h1>" \
+            --auto-exit=3 > /tmp/poc.log 2>&1 || true
+          cat /tmp/poc.log
+          grep -q "Runtime.evaluate success=1" /tmp/poc.log
+          sleep 0.5
+          ORPHANS="$({ pgrep -f "CefPoC Helper" || true; } | wc -l | tr -d ' ')"
+          test "$ORPHANS" = "0"
+
+      - name: Verify release archive packaging & SHA-256 checksum
+        run: |
+          ./scripts/package-release.sh
+          cd dist
+          shasum -a 256 -c *.sha256
+          ls -lh

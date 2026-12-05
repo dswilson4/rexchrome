@@ -84,6 +84,8 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
     if m == .command {
       switch c {
       case "l": p.focusURL(); return true
+      case "f": p.showFindBar(); return true
+      case "g": p.findNext(); return true
       case "r": p.backend.reload(ignoreCache: false); return true
       case "[": p.backend.goBack(); return true
       case "]": p.backend.goForward(); return true
@@ -94,6 +96,8 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       default: break
       }
     }
+    if m == [.command, .shift], c == "g" { p.findPrevious(); return true }
+    if m.isEmpty, e.keyCode == 53, p.isFindVisible { p.hideFindBar(); return true }
     if m == [.command, .shift], c == "r" { p.backend.reload(ignoreCache: true); return true }
     if m == [.command, .option], c == "i" {
       if p.backend.hasDevTools { p.backend.closeDevTools() } else { p.backend.openDevTools() }
@@ -241,7 +245,7 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
     }
     if route != "/info" { p.lastActive = Date() }
 
-    if ["/eval", "/snapshot", "/click", "/type", "/press", "/shot", "/wait"].contains(route) {
+    if ["/eval", "/snapshot", "/click", "/type", "/press", "/shot", "/pdf", "/find", "/wait"].contains(route) {
       if let saved = p.suspendedURL {
         return fail("pane \(p.id) is suspended (\(saved)); run `rexchrome resume -b \(p.id)` or navigate first")
       }
@@ -324,6 +328,21 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
     case "/resume":
       p.resumeIfSuspended { err in
         err == nil ? ok(p.info()) : reply(502, ["error": err!, "url": p.backend.currentURL])
+      }
+
+    case "/mute":
+      let muted = (input["muted"] as? Bool) ?? !p.backend.isMuted
+      p.backend.setMuted(muted)
+      p.updateChrome()
+      ok(p.info())
+
+    case "/find":
+      let text = input["text"] as? String ?? ""
+      let forward = input["forward"] as? Bool ?? true
+      let next = input["next"] as? Bool ?? false
+      let clear = input["clear"] as? Bool ?? false
+      p.findViaAPI(text: text, forward: forward, findNext: next, clear: clear) { res in
+        ok(res)
       }
 
     case "/console":
@@ -449,15 +468,41 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
 
     case "/shot":
       let path = (input["path"] as? String) ?? NSTemporaryDirectory() + "rexchrome-\(p.id.suffix(6))-\(Int(Date().timeIntervalSince1970)).png"
+      let fullPage = input["full_page"] as? Bool ?? false
       guard path.lowercased().hasSuffix(".png") else { return fail("screenshot path must end in .png") }
-      p.backend.screenshot(path: path) { info, err in
+      p.backend.screenshot(path: path, fullPage: fullPage) { info, err in
         if let info { ok(info) } else { fail(err ?? "screenshot failed") }
+      }
+
+    case "/pdf":
+      let path = (input["path"] as? String) ?? NSTemporaryDirectory() + "rexchrome-\(p.id.suffix(6))-\(Int(Date().timeIntervalSince1970)).pdf"
+      guard path.lowercased().hasSuffix(".pdf") else { return fail("pdf path must end in .pdf") }
+      p.backend.printToPDF(path: path) { info, err in
+        if let info { ok(info) } else { fail(err ?? "pdf export failed") }
       }
 
     case "/wait":
       let deadline = Date().addingTimeInterval((input["timeout"] as? NSNumber)?.doubleValue ?? 15)
-      let args: [String: Any] = ["selector": input["selector"] as? String ?? "", "text": input["text"] as? String ?? ""]
+      let sel = input["selector"] as? String ?? ""
+      let text = input["text"] as? String ?? ""
+      let idleMs = (input["network_idle_ms"] as? NSNumber)?.doubleValue ?? 0
+      let args: [String: Any] = ["selector": sel, "text": text]
+      func checkIdle() -> Bool {
+        guard idleMs > 0 else { return true }
+        guard let tel = p.backend as? TelemetryBackendCapability else { return true }
+        if tel.inflightRequestCount > 0 { return false }
+        let quietMs = Date().timeIntervalSince(tel.lastNetworkActivity) * 1000.0
+        return quietMs >= idleMs
+      }
       func poll() {
+        if !checkIdle() {
+          if Date() > deadline { return reply(408, ["error": "timed out waiting for network idle"]) }
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: poll)
+          return
+        }
+        if sel.isEmpty && text.isEmpty {
+          return ok(p.info())
+        }
         p.backend.evalExpression(BrowserJS.call(BrowserJS.exists, args: args)) { v, _ in
           if v as? Bool == true { return ok(p.info()) }
           if Date() > deadline { return reply(408, ["error": "timed out"]) }

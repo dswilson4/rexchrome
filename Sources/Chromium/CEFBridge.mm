@@ -19,10 +19,12 @@
 #include "include/cef_browser_process_handler.h"
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
+#include "include/cef_context_menu_handler.h"
 #include "include/cef_devtools_message_observer.h"
 #include "include/cef_dialog_handler.h"
 #include "include/cef_display_handler.h"
 #include "include/cef_download_handler.h"
+#include "include/cef_find_handler.h"
 #include "include/cef_focus_handler.h"
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
@@ -513,6 +515,8 @@ class PaneClient final : public CefClient,
                          public CefDialogHandler,
                          public CefDownloadHandler,
                          public CefPermissionHandler,
+                         public CefFindHandler,
+                         public CefContextMenuHandler,
                          public CefRequestHandler {
  public:
   explicit PaneClient(int64_t handle) : handle_(handle) {}
@@ -525,6 +529,8 @@ class PaneClient final : public CefClient,
   CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+  CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
 
   // -------------------------------------------------------------------------
@@ -1051,6 +1057,97 @@ class PaneClient final : public CefClient,
   }
 
   // -------------------------------------------------------------------------
+  // CefFindHandler (Cmd-F match count & active ordinal callbacks)
+  // -------------------------------------------------------------------------
+  void OnFindResult(CefRefPtr<CefBrowser> browser,
+                    int identifier,
+                    int count,
+                    const CefRect& selectionRect,
+                    int activeMatchOrdinal,
+                    bool finalUpdate) override {
+    (void)identifier;
+    (void)selectionRect;
+    CEF_REQUIRE_UI_THREAD();
+    auto it = state().panes.find(handle_);
+    if (it == state().panes.end() || !it->second->browser ||
+        !it->second->browser->IsSame(browser)) {
+      return;
+    }
+    PaneRecord* rec = it->second.get();
+    if (rec->callbacks.on_find_result) {
+      rec->callbacks.on_find_result(handle_, count, activeMatchOrdinal, finalUpdate, rec->ctx);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // CefContextMenuHandler (Open Link in New Rex Pane, Copy Link, Inspect)
+  // -------------------------------------------------------------------------
+  static constexpr int kMenuOpenLinkInRexPane = MENU_ID_USER_FIRST + 1;
+  static constexpr int kMenuCopyLinkAddress = MENU_ID_USER_FIRST + 2;
+  static constexpr int kMenuInspectElement = MENU_ID_USER_FIRST + 3;
+
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser,
+                           CefRefPtr<CefFrame> frame,
+                           CefRefPtr<CefContextMenuParams> params,
+                           CefRefPtr<CefMenuModel> model) override {
+    (void)browser;
+    (void)frame;
+    CEF_REQUIRE_UI_THREAD();
+    if (!params || !model) {
+      return;
+    }
+    std::string link = params->GetLinkUrl().ToString();
+    if (!link.empty()) {
+      model->InsertItemAt(0, kMenuOpenLinkInRexPane, "Open Link in New Rex Pane");
+      model->InsertItemAt(1, kMenuCopyLinkAddress, "Copy Link Address");
+      model->InsertSeparatorAt(2);
+    }
+    if (model->GetCount() > 0) {
+      model->AddSeparator();
+    }
+    model->AddItem(kMenuInspectElement, "Inspect Element");
+  }
+
+  bool OnContextMenuCommand(CefRefPtr<CefBrowser> browser,
+                            CefRefPtr<CefFrame> frame,
+                            CefRefPtr<CefContextMenuParams> params,
+                            int command_id,
+                            EventFlags event_flags) override {
+    (void)frame;
+    (void)event_flags;
+    CEF_REQUIRE_UI_THREAD();
+    if (!params) {
+      return false;
+    }
+    if (command_id == kMenuOpenLinkInRexPane) {
+      std::string link = params->GetLinkUrl().ToString();
+      auto it = state().panes.find(handle_);
+      if (!link.empty() && it != state().panes.end() && it->second->callbacks.on_open_url_in_pane) {
+        it->second->callbacks.on_open_url_in_pane(handle_, link.c_str(), it->second->ctx);
+      }
+      return true;
+    }
+    if (command_id == kMenuCopyLinkAddress) {
+      std::string link = params->GetLinkUrl().ToString();
+      if (!link.empty()) {
+        NSPasteboard* pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:[NSString stringWithUTF8String:link.c_str()] forType:NSPasteboardTypeString];
+      }
+      return true;
+    }
+    if (command_id == kMenuInspectElement && browser) {
+      CefWindowInfo info;
+      CefBrowserSettings settings;
+      CefPoint inspect_at(params->GetXCoord(), params->GetYCoord());
+      browser->GetHost()->ShowDevTools(info, nullptr, settings, inspect_at);
+      [NSApp activateIgnoringOtherApps:YES];
+      return true;
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
   // CefRequestHandler (renderer crash notification)
   // -------------------------------------------------------------------------
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
@@ -1509,6 +1606,49 @@ void cef_bridge_notify_screen_changed(int64_t handle) {
     return;
   }
   it->second->browser->GetHost()->NotifyScreenInfoChanged();
+}
+
+void cef_bridge_find(int64_t handle, const char* text, bool forward, bool match_case, bool find_next) {
+  if (!text || text[0] == '\0') {
+    cef_bridge_stop_finding(handle, true);
+    return;
+  }
+  auto it = state().panes.find(handle);
+  if (it == state().panes.end() || !it->second->browser) {
+    return;
+  }
+  CefRefPtr<CefBrowserHost> host = it->second->browser->GetHost();
+  if (!find_next) {
+    host->StopFinding(true);
+    host->Find(text, forward, match_case, false);
+    host->Find(text, forward, match_case, true);
+  } else {
+    host->Find(text, forward, match_case, true);
+  }
+}
+
+void cef_bridge_stop_finding(int64_t handle, bool clear_selection) {
+  auto it = state().panes.find(handle);
+  if (it == state().panes.end() || !it->second->browser) {
+    return;
+  }
+  it->second->browser->GetHost()->StopFinding(clear_selection);
+}
+
+void cef_bridge_set_audio_muted(int64_t handle, bool muted) {
+  auto it = state().panes.find(handle);
+  if (it == state().panes.end() || !it->second->browser) {
+    return;
+  }
+  it->second->browser->GetHost()->SetAudioMuted(muted);
+}
+
+int cef_bridge_is_audio_muted(int64_t handle) {
+  auto it = state().panes.find(handle);
+  if (it == state().panes.end() || !it->second->browser) {
+    return 0;
+  }
+  return it->second->browser->GetHost()->IsAudioMuted() ? 1 : 0;
 }
 
 int cef_bridge_send_cdp(int64_t handle,

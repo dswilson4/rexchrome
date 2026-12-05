@@ -26,6 +26,7 @@ typedef struct {
   void (*on_download)(int64_t handle, const char* path, bool complete, void* ctx);
   void (*on_cdp_event)(int64_t handle, const char* method, const char* params_json, void* ctx);
   void (*on_permission)(int64_t handle, const char* origin, const char* permissions, const char* decision, void* ctx);
+  void (*on_find_result)(int64_t handle, int count, int active_ordinal, bool final_update, void* ctx);
 } CefBridgeCallbacks;
 
 // Must be called before touching NSApplication.shared in Swift/Obj-C so that
@@ -91,6 +92,10 @@ void cef_bridge_show_devtools(int64_t handle);
 void cef_bridge_close_devtools(int64_t handle);
 int cef_bridge_has_devtools(int64_t handle);
 void cef_bridge_notify_screen_changed(int64_t handle);
+void cef_bridge_find(int64_t handle, const char* text, bool forward, bool match_case, bool find_next);
+void cef_bridge_stop_finding(int64_t handle, bool clear_selection);
+void cef_bridge_set_audio_muted(int64_t handle, bool muted);
+int cef_bridge_is_audio_muted(int64_t handle);
 
 // Sends an in-process Chrome DevTools Protocol method call directly to the
 // browser (no TCP debugging port required; works even when window is hidden).

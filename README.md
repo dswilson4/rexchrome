@@ -81,7 +81,11 @@ rexchrome click -b "$id" e3
 rexchrome type -b "$id" --clear --submit e1 "hello"
 rexchrome press -b "$id" escape
 rexchrome eval -b "$id" "document.title"
-rexchrome screenshot -b "$id" /tmp/pane.png
+rexchrome screenshot -b "$id" --full-page /tmp/pane.png
+rexchrome pdf -b "$id" /tmp/pane.pdf
+rexchrome wait -b "$id" --network-idle 500
+rexchrome find -b "$id" "needle"
+rexchrome mute -b "$id"
 rexchrome console -b "$id" --errors
 rexchrome network -b "$id" --errors
 rexchrome devtools -b "$id"            # or --close
@@ -115,6 +119,7 @@ await browser.close(); // detaches without closing the Rex pane
 | Key | Action |
 | --- | --- |
 | `Cmd-L` | Focus address bar |
+| `Cmd-F` / `Cmd-G` / `Shift-Cmd-G` | Find in page / next / previous (`Esc` closes) |
 | `Cmd-R` / `Shift-Cmd-R` | Reload / hard reload |
 | `Cmd-[` / `Cmd-]` | Back / forward |
 | `Cmd-+` / `Cmd--` / `Cmd-0` | Zoom |

@@ -19,8 +19,11 @@ rexchrome click -b "$id" e3
 rexchrome type -b "$id" --clear --submit e1 'search query'
 rexchrome press -b "$id" escape
 rexchrome eval -b "$id" 'document.title'
-rexchrome wait -b "$id" --text 'Ready' --timeout 15
-rexchrome screenshot -b "$id" /tmp/pane.png
+rexchrome wait -b "$id" --text 'Ready' --network-idle 500 --timeout 15
+rexchrome screenshot -b "$id" --full-page /tmp/pane.png
+rexchrome pdf -b "$id" /tmp/pane.pdf
+rexchrome find -b "$id" 'search term'
+rexchrome mute -b "$id"
 rexchrome console -b "$id" --errors
 rexchrome network -b "$id" --errors
 rexchrome close -b "$id"

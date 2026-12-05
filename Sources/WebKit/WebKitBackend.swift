@@ -18,6 +18,7 @@ final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUID
   var lastError: String?
   let supportsOffscreenInput = false
   var hasDevTools: Bool { false }
+  var isMuted: Bool { false }
 
   private var popups: [WebKitPopup] = []
   private var observersRegistered = false
@@ -94,6 +95,20 @@ final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUID
   func closeDevTools() {}
   func notifyScreenChanged() {}
   func setLifecycleFrozen(_ frozen: Bool) {}
+  func setMuted(_ muted: Bool) {}
+  func find(_ text: String, forward: Bool, findNext: Bool) {
+    let cfg = WKFindConfiguration()
+    cfg.backwards = !forward
+    cfg.wraps = true
+    web.find(text, configuration: cfg) { [weak self] result in
+      guard let self else { return }
+      let count = result.matchFound ? 1 : 0
+      self.delegate?.backend(self, didUpdateFind: count, active: count, final: true)
+    }
+  }
+  func stopFinding(clearSelection: Bool) {
+    delegate?.backend(self, didUpdateFind: 0, active: 0, final: true)
+  }
 
   func evalExpression(_ expression: String, _ done: @escaping (Any?, String?) -> Void) {
     web.callAsyncJavaScript("return await (\(expression));", arguments: [:], in: nil, in: .page) { r in
@@ -145,7 +160,8 @@ final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUID
     done(nil)
   }
 
-  func screenshot(path: String, _ done: @escaping ([String: Any]?, String?) -> Void) {
+  func screenshot(path: String, fullPage: Bool, _ done: @escaping ([String: Any]?, String?) -> Void) {
+    let _ = fullPage
     web.takeSnapshot(with: nil) { img, err in
       guard let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
             let png = rep.representation(using: .png, properties: [:]) else {
@@ -157,6 +173,22 @@ final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUID
         done(["path": path, "width": rep.pixelsWide, "height": rep.pixelsHigh, "bytes": png.count], nil)
       } catch {
         done(nil, error.localizedDescription)
+      }
+    }
+  }
+
+  func printToPDF(path: String, _ done: @escaping ([String: Any]?, String?) -> Void) {
+    web.createPDF(configuration: WKPDFConfiguration()) { result in
+      switch result {
+      case .success(let data):
+        do {
+          try data.write(to: URL(fileURLWithPath: path))
+          done(["path": path, "bytes": data.count], nil)
+        } catch {
+          done(nil, error.localizedDescription)
+        }
+      case .failure(let err):
+        done(nil, err.localizedDescription)
       }
     }
   }

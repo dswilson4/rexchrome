@@ -38,6 +38,8 @@ protocol BrowserBackendDelegate: AnyObject {
   func backendDidFailLoad(_ backend: BrowserBackend, error: String)
   func backendDidReceiveFocus(_ backend: BrowserBackend)
   func backend(_ backend: BrowserBackend, openURLInNewPane url: String)
+  func backend(_ backend: BrowserBackend, didUpdateFind count: Int, active: Int, final: Bool)
+  func backend(_ backend: BrowserBackend, didDownload path: String, complete: Bool)
   func backendDidClose(_ backend: BrowserBackend)
 }
 
@@ -53,6 +55,7 @@ protocol BrowserBackend: AnyObject {
   var lastError: String? { get }
   var supportsOffscreenInput: Bool { get }
   var hasDevTools: Bool { get }
+  var isMuted: Bool { get }
   var delegate: BrowserBackendDelegate? { get set }
 
   func resize(to size: CGSize)
@@ -68,12 +71,16 @@ protocol BrowserBackend: AnyObject {
   func closeDevTools()
   func notifyScreenChanged()
   func setLifecycleFrozen(_ frozen: Bool)
+  func setMuted(_ muted: Bool)
+  func find(_ text: String, forward: Bool, findNext: Bool)
+  func stopFinding(clearSelection: Bool)
 
   func evalExpression(_ expression: String, _ done: @escaping (Any?, String?) -> Void)
   func click(x: Double, y: Double, _ done: @escaping (String?) -> Void)
   func insertText(_ text: String, _ done: @escaping (String?) -> Void)
   func pressKey(_ key: String, _ done: @escaping (String?) -> Void)
-  func screenshot(path: String, _ done: @escaping ([String: Any]?, String?) -> Void)
+  func screenshot(path: String, fullPage: Bool, _ done: @escaping ([String: Any]?, String?) -> Void)
+  func printToPDF(path: String, _ done: @escaping ([String: Any]?, String?) -> Void)
   func close()
 }
 
@@ -84,6 +91,8 @@ protocol CDPBackendCapability: AnyObject {
 }
 
 protocol TelemetryBackendCapability: AnyObject {
+  var inflightRequestCount: Int { get }
+  var lastNetworkActivity: Date { get }
   func consoleEntries(clear: Bool, errorsOnly: Bool, limit: Int) -> [[String: Any]]
   func networkRequests(clear: Bool, errorsOnly: Bool, limit: Int) -> [[String: Any]]
 }

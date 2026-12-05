@@ -23,6 +23,8 @@ Panes:
   policy      Set background lifecycle policy (keep-alive|throttle|suspend)
   suspend     Unload a pane to about:blank (remembering its URL)
   resume      Reload a suspended pane's saved URL
+  mute        Mute a pane's audio (or `unmute`)
+  find        Find text in page (--prev, --next, --clear)
 
 Browse:
   nav         Go to a URL and wait for it to load
@@ -37,8 +39,9 @@ Automation (works on-screen AND off-screen via in-process CDP on Chromium panes)
   type        Type text via CDP Input.insertText (--clear, --submit)
   press       Press a key via CDP Input.dispatchKeyEvent
   eval        Evaluate JavaScript via CDP Runtime.evaluate
-  wait        Wait for --selector, --text, or page load
-  screenshot  Save a PNG via CDP Page.captureScreenshot
+  wait        Wait for --selector, --text, --network-idle [ms], or page load
+  screenshot  Save a PNG via CDP Page.captureScreenshot (--full-page)
+  pdf         Export page to PDF via CDP Page.printToPDF
   console     Print buffered JS console messages & exceptions (--errors, --clear, --limit N)
   network     Print buffered HTTP requests & failures (--errors, --clear, --limit N)
   cdp         Print deterministic targetId / ws_url or run a raw CDP method
@@ -275,6 +278,33 @@ case "$cmd" in
     api /resume "$(target)" 60 | print_info
     ;;
 
+  mute)
+    parse "$@"
+    api /mute "$(jq -nc --arg id "$block" '{id:$id, muted:true}')" | print_info
+    ;;
+
+  unmute)
+    parse "$@"
+    api /mute "$(jq -nc --arg id "$block" '{id:$id, muted:false}')" | print_info
+    ;;
+
+  find)
+    parse "$@"
+    forward=true next=false clear=false words=()
+    for a in "${rest[@]}"; do
+      case "$a" in
+        --prev|--previous) forward=false; next=true ;;
+        --next) forward=true; next=true ;;
+        --clear) clear=true ;;
+        *) words+=("$a") ;;
+      esac
+    done
+    query="${words[*]:-}"
+    [ "$clear" = true ] || [ -n "$query" ] || die "find needs QUERY or --clear"
+    api /find "$(jq -nc --arg id "$block" --arg t "$query" --argjson f "$forward" --argjson n "$next" --argjson c "$clear" \
+      '{id:$id, text:$t, forward:$f, next:$n, clear:$c}')" | jq .
+    ;;
+
   close)
     parse "$@"
     info="$(api /info "$(target)")"
@@ -334,28 +364,50 @@ case "$cmd" in
 
   wait)
     parse "$@"
-    sel="" text="" timeout=15
+    sel="" text="" timeout=15 idle_ms=0
     set -- ${rest[@]+"${rest[@]}"}
     while [ $# -gt 0 ]; do
       case "$1" in
         --selector) need $# "$1"; sel="$2"; shift 2 ;;
         --text) need $# "$1"; text="$2"; shift 2 ;;
         --timeout) need $# "$1"; timeout="$2"; shift 2 ;;
+        --network-idle)
+          if [ $# -ge 2 ] && [[ "$2" =~ ^[0-9]+$ ]]; then idle_ms="$2"; shift 2
+          else idle_ms=500; shift; fi ;;
+        --network-idle=*) idle_ms="${1#*=}"; shift ;;
         *) die "unknown argument: $1" ;;
       esac
     done
-    api /wait "$(jq -nc --arg id "$block" --arg s "$sel" --arg t "$text" --argjson to "$timeout" \
-      '{id:$id, selector:$s, text:$t, timeout:$to}')" $((timeout + 5)) | print_info
+    api /wait "$(jq -nc --arg id "$block" --arg s "$sel" --arg t "$text" --argjson to "$timeout" --argjson ni "$idle_ms" \
+      '{id:$id, selector:$s, text:$t, timeout:$to, network_idle_ms:$ni}')" $((timeout + 5)) | print_info
     ;;
 
   screenshot|shot)
+    parse "$@"
+    full_page=false paths=()
+    for a in "${rest[@]}"; do
+      case "$a" in
+        --full-page|--full) full_page=true ;;
+        *) paths+=("$a") ;;
+      esac
+    done
+    if [ ${#paths[@]} -ge 1 ]; then
+      dir="$(cd "$(dirname "${paths[0]}")" && pwd -P)" || die "no such directory: $(dirname "${paths[0]}")"
+      body="$(jq -nc --arg id "$block" --arg p "$dir/$(basename "${paths[0]}")" --argjson fp "$full_page" '{id:$id, path:$p, full_page:$fp}')"
+    else
+      body="$(jq -nc --arg id "$block" --argjson fp "$full_page" '{id:$id, full_page:$fp}')"
+    fi
+    api /shot "$body" | jq -r .path
+    ;;
+
+  pdf)
     parse "$@"
     body="$(target)"
     if [ ${#rest[@]} -ge 1 ]; then
       dir="$(cd "$(dirname "${rest[0]}")" && pwd -P)" || die "no such directory: $(dirname "${rest[0]}")"
       body="$(jq -nc --arg id "$block" --arg p "$dir/$(basename "${rest[0]}")" '{id:$id, path:$p}')"
     fi
-    api /shot "$body" | jq -r .path
+    api /pdf "$body" | jq -r .path
     ;;
 
   console)
