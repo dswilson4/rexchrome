@@ -27,6 +27,7 @@ final class Tracker {
   private var tickTimer: Timer?
   private var currentInterval: TimeInterval = 0
   private var fastUntil = Date.distantPast
+  private var lastLearnAt = Date.distantPast
   private var refreshDebounceWork: DispatchWorkItem?
   private var lastRexSnapshot: [RexWindow] = []
   private var lastFrontmostBundle = ""
@@ -41,12 +42,11 @@ final class Tracker {
   func start() {
     bumpActivity(seconds: 2.0)
     scheduleTick(interval: fastInterval)
-    Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+    Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
       guard let self, let host = self.host, !host.allSurfaces.isEmpty else { return }
       self.insets = RexPrefs.read()
-      self.learnWindows()
     }
-    Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+    Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
       self?.refreshAll()
     }
     let nc = NSWorkspace.shared.notificationCenter
@@ -90,10 +90,10 @@ final class Tracker {
     let p = Process()
     if config.rexBin.contains("/") {
       p.executableURL = URL(fileURLWithPath: config.rexBin)
-      p.arguments = ["events", "--all", "--json"]
+      p.arguments = ["events", "--json"]
     } else {
       p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-      p.arguments = [config.rexBin, "events", "--all", "--json"]
+      p.arguments = [config.rexBin, "events", "--json"]
     }
     let out = Pipe()
     p.standardOutput = out
@@ -170,16 +170,16 @@ final class Tracker {
         self.refreshing.remove(session)
         for (id, d) in shown { self.displayed[id] = d }
         for (id, g) in grids { self.grids[id] = g }
-        if let v { self.views[session] = v; self.reconcile(session) }
+        if let v { self.views[session] = v; self.reconcile(session, snapshotIDs: Set(ids)) }
         if self.dirty.remove(session) != nil { self.refresh(session) }
       }
     }
   }
 
-  func reconcile(_ session: String) {
+  func reconcile(_ session: String, snapshotIDs: Set<String>) {
     guard let host, let v = views[session] else { return }
-    let ids = Set(RexGeometry.allBlockIDs(v))
-    for p in host.allSurfaces where p.session == session && !ids.contains(p.id) {
+    let liveIDs = Set(RexGeometry.allBlockIDs(v))
+    for p in host.allSurfaces where p.session == session && snapshotIDs.contains(p.id) && !liveIDs.contains(p.id) {
       host.closeSurface(id: p.id)
     }
   }
@@ -214,6 +214,12 @@ final class Tracker {
     let rexActive = frontBundle.hasPrefix("com.superlogical.rex")
     let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
     let ours = Set(surfaces.map { $0.window.windowNumber })
+
+    let now = Date()
+    if now.timeIntervalSince(lastLearnAt) >= 0.5 {
+      lastLearnAt = now
+      learnWindows(wins: rexWins, rexActive: rexActive)
+    }
 
     if rexWins != lastRexSnapshot || frontBundle != lastFrontmostBundle {
       lastRexSnapshot = rexWins
@@ -263,10 +269,14 @@ final class Tracker {
       if let iMine, let iRex, iMine < iRex {
         stacked = order[(iMine + 1)..<iRex].allSatisfy { ours.contains($0) }
       }
+      let wasVisible = s.visible
       if !s.visible || !stacked {
         p.window.order(.above, relativeTo: rw.number)
       }
       s.visible = true
+      if !wasVisible {
+        p.onVisibilityChanged(visible: true)
+      }
       if s.pendingFocus {
         s.pendingFocus = false
         host.focusSurface(p)
@@ -284,13 +294,11 @@ final class Tracker {
     }
   }
 
-  func learnWindows() {
-    let wins = Tracker.rexWindows().rex
+  func learnWindows(wins: [RexWindow], rexActive: Bool) {
     let live = Set(wins.map(\.number))
     windowSession = windowSession.filter { live.contains($0.key) }
     focusedSession = (RexPrefs.value("lastFocusedSession") as? Data)
       .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["sessionID"] as? String
-    let rexActive = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
     guard rexActive, let front = wins.first, let session = focusedSession else { pendingPair = nil; return }
     if let p = pendingPair, p.0 == front.number, p.1 == session {
       windowSession = windowSession.filter { $0.value != session }
@@ -325,6 +333,7 @@ final class Tracker {
     if p.sync.visible {
       p.window.orderOut(nil)
       p.sync.visible = false
+      p.onVisibilityChanged(visible: false)
     }
   }
 }

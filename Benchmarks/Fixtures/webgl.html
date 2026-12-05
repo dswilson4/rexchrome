@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WebGL Shader Benchmark</title>
+<style>
+  :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+  body { margin: 0; background: #0d1117; color: #e6edf3; padding: 16px; }
+  canvas { width: 100%; height: 280px; border-radius: 8px; border: 1px solid #30363d; display: block; }
+  .bar { display: flex; justify-content: space-between; margin-bottom: 10px; font-size: 13px; color: #8b949e; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <strong>WebGL Fragment Shader</strong>
+  <span id="gl-info">initializing...</span>
+</div>
+<canvas id="gl" width="640" height="280"></canvas>
+<script>
+  const canvas = document.getElementById('gl');
+  const gl = canvas.getContext('webgl');
+  const info = document.getElementById('gl-info');
+  window.__glFrames = 0;
+  if (!gl) {
+    info.textContent = 'webgl unavailable';
+  } else {
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, 'attribute vec2 p; varying vec2 v; void main(){ v=p*0.5+0.5; gl_Position=vec4(p,0.0,1.0); }');
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, 'precision mediump float; varying vec2 v; uniform float t; void main(){ float r=0.5+0.5*sin(v.x*6.0+t); float g=0.5+0.5*cos(v.y*6.0-t*0.7); float b=0.5+0.5*sin((v.x+v.y)*4.0+t*0.5); gl_FragColor=vec4(r*0.45,g*0.55,b*0.75,1.0); }');
+    gl.compileShader(fs);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog); gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'p');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const tLoc = gl.getUniformLocation(prog, 't');
+    info.textContent = gl.getParameter(gl.RENDERER) || 'webgl ok';
+    function draw() {
+      window.__glFrames++;
+      gl.uniform1f(tLoc, window.__glFrames * 0.05);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    setInterval(draw, 50);
+    draw();
+  }
+</script>
+</body>
+</html>

@@ -17,6 +17,21 @@ enum BrowserEngine: String {
   var apiName: String { self == .chromium ? "chromium-cef" : "webkit" }
 }
 
+enum PanePolicy: String {
+  case keepAlive = "keep-alive"
+  case throttle = "throttle"
+  case suspend = "suspend"
+
+  static func parse(_ raw: String?) -> PanePolicy {
+    switch raw?.lowercased() {
+    case "throttle", "throttled", "freeze": return .throttle
+    case "suspend", "suspended": return .suspend
+    case "keep-alive", "keepalive", "active": return .keepAlive
+    default: return PanePolicy(rawValue: config.defaultPolicy) ?? .keepAlive
+    }
+  }
+}
+
 protocol BrowserBackendDelegate: AnyObject {
   func backendDidUpdateState(_ backend: BrowserBackend)
   func backendDidFinishLoad(_ backend: BrowserBackend)
@@ -37,6 +52,7 @@ protocol BrowserBackend: AnyObject {
   var canGoForward: Bool { get }
   var lastError: String? { get }
   var supportsOffscreenInput: Bool { get }
+  var hasDevTools: Bool { get }
   var delegate: BrowserBackendDelegate? { get set }
 
   func resize(to size: CGSize)
@@ -49,6 +65,9 @@ protocol BrowserBackend: AnyObject {
   func zoomOut()
   func zoomReset()
   func openDevTools()
+  func closeDevTools()
+  func notifyScreenChanged()
+  func setLifecycleFrozen(_ frozen: Bool)
 
   func evalExpression(_ expression: String, _ done: @escaping (Any?, String?) -> Void)
   func click(x: Double, y: Double, _ done: @escaping (String?) -> Void)

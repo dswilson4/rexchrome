@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Interactive Table Benchmark</title>
+<style>
+  :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+  body { margin: 0; background: #0d1117; color: #e6edf3; padding: 16px; }
+  .toolbar { display: flex; gap: 10px; margin-bottom: 12px; align-items: center; }
+  input, button { background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { border-bottom: 1px solid #21262d; padding: 6px 8px; text-align: left; }
+  th { position: sticky; top: 0; background: #161b22; cursor: pointer; }
+  .badge { padding: 2px 6px; border-radius: 999px; font-size: 11px; }
+  .ok { background: #1f4d2e; color: #7ee787; }
+  .warn { background: #4d3815; color: #f2cc60; }
+  .err { background: #5a1d1d; color: #ff7b72; }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <strong>Interactive Data Table (500 rows)</strong>
+  <input id="filter" placeholder="Filter rows..." />
+  <button id="sort-latency">Sort Latency</button>
+  <span id="summary"></span>
+</div>
+<table>
+  <thead><tr><th>ID</th><th>Service</th><th>Region</th><th>Status</th><th>Latency (ms)</th><th>Throughput</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<script>
+  const services = ['gateway', 'auth', 'billing', 'search', 'indexer', 'worker', 'cache', 'metrics'];
+  const regions = ['us-east-1', 'us-west-2', 'eu-west-1', 'ap-northeast-1'];
+  const statuses = ['ok', 'ok', 'ok', 'warn', 'err'];
+  const data = Array.from({ length: 500 }, (_, i) => ({
+    id: 1000 + i,
+    service: services[i % services.length] + '-' + (i % 7),
+    region: regions[i % regions.length],
+    status: statuses[(i * 7) % statuses.length],
+    latency: ((i * 37) % 480) + 12,
+    rps: ((i * 91) % 2400) + 50,
+  }));
+  let asc = false;
+  const tbody = document.getElementById('rows');
+  const summary = document.getElementById('summary');
+  function render(query = '') {
+    const q = query.trim().toLowerCase();
+    const list = q ? data.filter(r => r.service.includes(q) || r.region.includes(q) || r.status.includes(q)) : data;
+    const frag = document.createDocumentFragment();
+    for (const r of list) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${r.id}</td><td>${r.service}</td><td>${r.region}</td><td><span class="badge ${r.status}">${r.status}</span></td><td>${r.latency}</td><td>${r.rps}/s</td>`;
+      frag.appendChild(tr);
+    }
+    tbody.replaceChildren(frag);
+    summary.textContent = `${list.length} rows`;
+  }
+  document.getElementById('filter').addEventListener('input', e => render(e.target.value));
+  document.getElementById('sort-latency').addEventListener('click', () => {
+    asc = !asc;
+    data.sort((a, b) => asc ? a.latency - b.latency : b.latency - a.latency);
+    render(document.getElementById('filter').value);
+  });
+  render();
+</script>
+</body>
+</html>

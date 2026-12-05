@@ -28,6 +28,7 @@
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_parser.h"
+#include "include/cef_permission_handler.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_version.h"
 #include "include/wrapper/cef_helpers.h"
@@ -65,6 +66,23 @@
 
 @end
 
+@interface RexOwnedWindowDelegate : NSObject <NSWindowDelegate>
+@property(nonatomic, copy) void (^onUserClose)(void);
+@end
+
+@implementation RexOwnedWindowDelegate
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+  (void)sender;
+  if (self.onUserClose) {
+    void (^cb)(void) = self.onUserClose;
+    self.onUserClose = nil;
+    cb();
+    return NO;
+  }
+  return YES;
+}
+@end
+
 // ---------------------------------------------------------------------------
 // Internal CEF runtime, external message pump, and per-pane browser state
 // ---------------------------------------------------------------------------
@@ -100,6 +118,69 @@ struct PaneRecord {
   bool closing = false;
   std::string pending_url;
   std::unordered_map<int, PendingCDP> cdp_pending;
+};
+
+// Lightweight CefClient for owned popup windows (e.g. OAuth sign-in).
+class OwnedWindowClient final : public CefClient,
+                                public CefLifeSpanHandler,
+                                public CefDisplayHandler {
+ public:
+  explicit OwnedWindowClient(NSWindow* win) : window_(win) {
+    if (window_) {
+      delegate_ = [[RexOwnedWindowDelegate alloc] init];
+      OwnedWindowClient* rawSelf = this;
+      delegate_.onUserClose = ^{
+        if (rawSelf->browser_) {
+          rawSelf->browser_->GetHost()->CloseBrowser(true);
+        } else if (rawSelf->window_) {
+          NSWindow* w = rawSelf->window_;
+          rawSelf->window_ = nil;
+          w.delegate = nil;
+          [w orderOut:nil];
+          [w close];
+        }
+      };
+      window_.delegate = delegate_;
+    }
+  }
+
+  CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    browser_ = browser;
+    if (window_ && browser->GetHost()->GetWindowHandle()) {
+      NSView* child = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser->GetHost()->GetWindowHandle());
+      child.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      child.frame = window_.contentView.bounds;
+    }
+  }
+
+  void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) override {
+    (void)browser;
+    CEF_REQUIRE_UI_THREAD();
+    if (window_ && !title.empty()) {
+      window_.title = [NSString stringWithUTF8String:title.ToString().c_str()];
+    }
+  }
+
+  bool DoClose(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (browser && browser->GetHost()->GetWindowHandle()) {
+      NSView* child = CAST_CEF_WINDOW_HANDLE_TO_NSVIEW(browser->GetHost()->GetWindowHandle());
+      [child removeFromSuperview];
+    }
+    return true;
+  }
+
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override;
+
+ private:
+  NSWindow* __strong window_ = nil;
+  RexOwnedWindowDelegate* __strong delegate_ = nil;
+  CefRefPtr<CefBrowser> browser_;
+  IMPLEMENT_REFCOUNTING(OwnedWindowClient);
 };
 
 struct RuntimeState {
@@ -215,18 +296,70 @@ void start_heartbeat_timer() {
   if (st.heartbeat_timer || !st.external_pump) {
     return;
   }
-  // Low-rate 150ms fallback pump when idle; OnScheduleMessagePumpWork wakes
+  // Low-rate 250ms fallback pump when idle; OnScheduleMessagePumpWork wakes
   // immediately (0-33ms) whenever Chromium schedules active tasks.
   dispatch_source_t hb = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
   dispatch_source_set_timer(hb,
-                            dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC),
-                            150 * NSEC_PER_MSEC,
-                            20 * NSEC_PER_MSEC);
+                            dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+                            250 * NSEC_PER_MSEC,
+                            30 * NSEC_PER_MSEC);
   dispatch_source_set_event_handler(hb, ^{
     do_external_work();
   });
   st.heartbeat_timer = hb;
   dispatch_resume(hb);
+}
+
+void OwnedWindowClient::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
+  (void)browser;
+  CEF_REQUIRE_UI_THREAD();
+  browser_ = nullptr;
+  if (window_) {
+    NSWindow* w = window_;
+    window_ = nil;
+    if (delegate_) {
+      delegate_.onUserClose = nil;
+    }
+    w.delegate = nil;
+    delegate_ = nil;
+    [w orderOut:nil];
+    [w close];
+  }
+}
+
+std::string describe_permissions(uint32_t mask) {
+  std::vector<std::string> names;
+  if (mask & CEF_PERMISSION_TYPE_CAMERA_STREAM) names.push_back("camera");
+  if (mask & CEF_PERMISSION_TYPE_MIC_STREAM) names.push_back("microphone");
+  if (mask & CEF_PERMISSION_TYPE_CLIPBOARD) names.push_back("clipboard");
+  if (mask & CEF_PERMISSION_TYPE_GEOLOCATION) names.push_back("geolocation");
+  if (mask & CEF_PERMISSION_TYPE_NOTIFICATIONS) names.push_back("notifications");
+  if (mask & CEF_PERMISSION_TYPE_LOCAL_FONTS) names.push_back("local-fonts");
+  if (mask & CEF_PERMISSION_TYPE_FILE_SYSTEM_ACCESS) names.push_back("file-system");
+  if (mask & CEF_PERMISSION_TYPE_LOCAL_NETWORK) names.push_back("local-network");
+  if (mask & CEF_PERMISSION_TYPE_LOOPBACK_NETWORK) names.push_back("loopback-network");
+  if (names.empty()) return "browser-permission";
+  std::string out;
+  for (size_t i = 0; i < names.size(); i++) {
+    if (i > 0) out += ", ";
+    out += names[i];
+  }
+  return out;
+}
+
+std::string describe_media_permissions(uint32_t mask) {
+  std::vector<std::string> names;
+  if (mask & CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE) names.push_back("microphone");
+  if (mask & CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE) names.push_back("camera");
+  if (mask & CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE) names.push_back("desktop-audio");
+  if (mask & CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE) names.push_back("screen-capture");
+  if (names.empty()) return "media";
+  std::string out;
+  for (size_t i = 0; i < names.size(); i++) {
+    if (i > 0) out += ", ";
+    out += names[i];
+  }
+  return out;
 }
 
 void maybe_finish_quit() {
@@ -379,6 +512,7 @@ class PaneClient final : public CefClient,
                          public CefJSDialogHandler,
                          public CefDialogHandler,
                          public CefDownloadHandler,
+                         public CefPermissionHandler,
                          public CefRequestHandler {
  public:
   explicit PaneClient(int64_t handle) : handle_(handle) {}
@@ -390,6 +524,7 @@ class PaneClient final : public CefClient,
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
   CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
 
   // -------------------------------------------------------------------------
@@ -413,15 +548,40 @@ class PaneClient final : public CefClient,
     (void)popup_id;
     (void)target_frame_name;
     (void)user_gesture;
-    (void)popupFeatures;
-    (void)windowInfo;
-    (void)client;
     (void)settings;
     (void)extra_info;
     (void)no_javascript_access;
     CEF_REQUIRE_UI_THREAD();
 
     if (target_disposition == CEF_WOD_NEW_POPUP) {
+      CGFloat w = popupFeatures.widthSet && popupFeatures.width > 120 ? popupFeatures.width : 520;
+      CGFloat h = popupFeatures.heightSet && popupFeatures.height > 120 ? popupFeatures.height : 680;
+      NSWindow* parentWin = host_window_for_pane(handle_);
+      NSRect originRect = NSMakeRect(200, 160, w, h);
+      if (parentWin) {
+        NSRect pf = parentWin.frame;
+        originRect = NSMakeRect(pf.origin.x + (pf.size.width - w) / 2.0,
+                                pf.origin.y + (pf.size.height - h) / 2.0, w, h);
+      }
+      NSWindow* popupWin = [[NSWindow alloc]
+          initWithContentRect:originRect
+                    styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                               NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
+                      backing:NSBackingStoreBuffered
+                        defer:NO];
+      popupWin.releasedWhenClosed = NO;
+      popupWin.title = @"RexChrome Popup";
+      popupWin.level = NSFloatingWindowLevel;
+      NSView* container = [[NSView alloc] initWithFrame:popupWin.contentView.bounds];
+      container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      [popupWin.contentView addSubview:container];
+      if (parentWin && parentWin.isVisible) {
+        [popupWin makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+      }
+      windowInfo.SetAsChild(CAST_NSVIEW_TO_CEF_WINDOW_HANDLE(container), CefRect(0, 0, (int)w, (int)h));
+      windowInfo.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+      client = new OwnedWindowClient(popupWin);
       return false;
     }
     auto it = state().panes.find(handle_);
@@ -793,6 +953,104 @@ class PaneClient final : public CefClient,
   }
 
   // -------------------------------------------------------------------------
+  // CefPermissionHandler (native macOS permission prompts + localhost clipboard)
+  // -------------------------------------------------------------------------
+  bool OnShowPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                              uint64_t prompt_id,
+                              const CefString& requesting_origin,
+                              uint32_t requested_permissions,
+                              CefRefPtr<CefPermissionPromptCallback> callback) override {
+    (void)browser;
+    (void)prompt_id;
+    CEF_REQUIRE_UI_THREAD();
+    std::string origin = requesting_origin.ToString();
+    std::string desc = describe_permissions(requested_permissions);
+    auto notify = [&](const char* decision) {
+      auto it = state().panes.find(handle_);
+      if (it != state().panes.end() && it->second->callbacks.on_permission) {
+        it->second->callbacks.on_permission(handle_, origin.c_str(), desc.c_str(), decision, it->second->ctx);
+      }
+    };
+
+    bool is_loopback = origin.rfind("http://127.0.0.1", 0) == 0 ||
+                       origin.rfind("http://localhost", 0) == 0 ||
+                       origin.rfind("http://[::1]", 0) == 0;
+    if (is_loopback && requested_permissions == CEF_PERMISSION_TYPE_CLIPBOARD) {
+      notify("allow-loopback");
+      callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);
+      return true;
+    }
+
+    NSWindow* win = host_window_for_pane(handle_);
+    if (!win || !win.isVisible) {
+      notify("deny-hidden");
+      callback->Continue(CEF_PERMISSION_RESULT_DENY);
+      return true;
+    }
+
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"Allow %s to access %s?", origin.c_str(), desc.c_str()];
+    [alert addButtonWithTitle:@"Allow"];
+    [alert addButtonWithTitle:@"Deny"];
+    CefRefPtr<CefPermissionPromptCallback> cb = callback;
+    int64_t h = handle_;
+    [alert beginSheetModalForWindow:win
+                  completionHandler:^(NSModalResponse resp) {
+                    bool allowed = (resp == NSAlertFirstButtonReturn);
+                    auto it = state().panes.find(h);
+                    if (it != state().panes.end() && it->second->callbacks.on_permission) {
+                      it->second->callbacks.on_permission(
+                          h, origin.c_str(), desc.c_str(), allowed ? "allow" : "deny", it->second->ctx);
+                    }
+                    cb->Continue(allowed ? CEF_PERMISSION_RESULT_ACCEPT : CEF_PERMISSION_RESULT_DENY);
+                  }];
+    return true;
+  }
+
+  bool OnRequestMediaAccessPermission(CefRefPtr<CefBrowser> browser,
+                                      CefRefPtr<CefFrame> frame,
+                                      const CefString& requesting_origin,
+                                      uint32_t requested_permissions,
+                                      CefRefPtr<CefMediaAccessCallback> callback) override {
+    (void)browser;
+    (void)frame;
+    CEF_REQUIRE_UI_THREAD();
+    std::string origin = requesting_origin.ToString();
+    std::string desc = describe_media_permissions(requested_permissions);
+    NSWindow* win = host_window_for_pane(handle_);
+    if (!win || !win.isVisible) {
+      auto it = state().panes.find(handle_);
+      if (it != state().panes.end() && it->second->callbacks.on_permission) {
+        it->second->callbacks.on_permission(handle_, origin.c_str(), desc.c_str(), "deny-hidden", it->second->ctx);
+      }
+      callback->Cancel();
+      return true;
+    }
+
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"Allow %s to use your %s?", origin.c_str(), desc.c_str()];
+    [alert addButtonWithTitle:@"Allow"];
+    [alert addButtonWithTitle:@"Deny"];
+    CefRefPtr<CefMediaAccessCallback> cb = callback;
+    int64_t h = handle_;
+    [alert beginSheetModalForWindow:win
+                  completionHandler:^(NSModalResponse resp) {
+                    bool allowed = (resp == NSAlertFirstButtonReturn);
+                    auto it = state().panes.find(h);
+                    if (it != state().panes.end() && it->second->callbacks.on_permission) {
+                      it->second->callbacks.on_permission(
+                          h, origin.c_str(), desc.c_str(), allowed ? "allow" : "deny", it->second->ctx);
+                    }
+                    if (allowed) {
+                      cb->Continue(requested_permissions);
+                    } else {
+                      cb->Cancel();
+                    }
+                  }];
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
   // CefRequestHandler (renderer crash notification)
   // -------------------------------------------------------------------------
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
@@ -901,6 +1159,14 @@ class RexChromeCefApp final : public CefApp, public CefBrowserProcessHandler {
     }
     if (state().remote_debugging_port > 0) {
       command_line->AppendSwitchWithValue("remote-debugging-address", "127.0.0.1");
+    }
+    // Ad-hoc signed macOS builds change CDHash on every rebuild, causing macOS
+    // Login Keychain to repeatedly prompt for "Chromium Safe Storage" (and block
+    // the browser until dismissed). Default to Chromium's mock keychain unless
+    // explicitly opted into real Keychain storage via REXCHROME_USE_KEYCHAIN=1.
+    const char* use_keychain = getenv("REXCHROME_USE_KEYCHAIN");
+    if (!use_keychain || std::string(use_keychain) != "1") {
+      command_line->AppendSwitch("use-mock-keychain");
     }
     command_line->AppendSwitch("disable-renderer-backgrounding");
     command_line->AppendSwitch("disable-background-timer-throttling");
@@ -1213,10 +1479,13 @@ void cef_bridge_show_devtools(int64_t handle) {
   if (it == state().panes.end() || !it->second->browser) {
     return;
   }
+  // CEF DevTools requires Chrome runtime style (Alloy style is rejected by CEF 158).
+  // Passing default CefWindowInfo opens/focuses Chromium's native DevTools window.
   CefWindowInfo info;
   CefBrowserSettings settings;
   CefPoint inspect_at;
   it->second->browser->GetHost()->ShowDevTools(info, nullptr, settings, inspect_at);
+  [NSApp activateIgnoringOtherApps:YES];
 }
 
 void cef_bridge_close_devtools(int64_t handle) {
@@ -1224,6 +1493,22 @@ void cef_bridge_close_devtools(int64_t handle) {
   if (it != state().panes.end() && it->second->browser) {
     it->second->browser->GetHost()->CloseDevTools();
   }
+}
+
+int cef_bridge_has_devtools(int64_t handle) {
+  auto it = state().panes.find(handle);
+  if (it == state().panes.end() || !it->second->browser) {
+    return 0;
+  }
+  return it->second->browser->GetHost()->HasDevTools() ? 1 : 0;
+}
+
+void cef_bridge_notify_screen_changed(int64_t handle) {
+  auto it = state().panes.find(handle);
+  if (it == state().panes.end() || !it->second->browser) {
+    return;
+  }
+  it->second->browser->GetHost()->NotifyScreenInfoChanged();
 }
 
 int cef_bridge_send_cdp(int64_t handle,

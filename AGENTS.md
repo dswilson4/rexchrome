@@ -26,11 +26,12 @@ rexchrome network -b "$id" --errors
 rexchrome close -b "$id"
 ```
 
-### Engine and profile selection
+### Engine, profile, and lifecycle policy
 
 - `--engine chromium` (default): Blink/V8 via CEF, in-process CDP, works even when the pane is off-screen or on another macOS Space, supports `console`, `network`, and `cdp`.
 - `--engine webkit`: system `WKWebView`; never loads CEF if no Chromium panes are opened. `click`/`type`/`press` require the pane to be visible on screen.
 - `--profile <name>`: isolated cookies and `localStorage` per profile (e.g. `--profile tenant-a` vs `--profile tenant-b`).
+- `--policy keep-alive|throttle|suspend`: control hidden-pane background work (`keep-alive` default for live automation, `throttle` freezes Blink page lifecycle via CDP `Page.setWebLifecycleState` while hidden and unfreezes automatically on visibility/commands, `suspend` unloads hidden panes to `about:blank` after `suspend_after` seconds and restores on visibility or `rexchrome resume`). You can also switch at runtime with `rexchrome policy -b "$id" throttle`, `rexchrome suspend -b "$id"`, and `rexchrome resume -b "$id"`.
 
 ### Inspecting JS errors and failed HTTP calls
 

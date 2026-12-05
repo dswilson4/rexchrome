@@ -25,6 +25,7 @@ typedef struct {
   void (*on_render_crash)(int64_t handle, int status, const char* reason, void* ctx);
   void (*on_download)(int64_t handle, const char* path, bool complete, void* ctx);
   void (*on_cdp_event)(int64_t handle, const char* method, const char* params_json, void* ctx);
+  void (*on_permission)(int64_t handle, const char* origin, const char* permissions, const char* decision, void* ctx);
 } CefBridgeCallbacks;
 
 // Must be called before touching NSApplication.shared in Swift/Obj-C so that
@@ -88,6 +89,8 @@ void cef_bridge_set_zoom_level(int64_t handle, double level);
 double cef_bridge_get_zoom_level(int64_t handle);
 void cef_bridge_show_devtools(int64_t handle);
 void cef_bridge_close_devtools(int64_t handle);
+int cef_bridge_has_devtools(int64_t handle);
+void cef_bridge_notify_screen_changed(int64_t handle);
 
 // Sends an in-process Chrome DevTools Protocol method call directly to the
 // browser (no TCP debugging port required; works even when window is hidden).

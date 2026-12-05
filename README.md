@@ -14,14 +14,15 @@ Each pane sits inside a borderless AppKit overlay window synced to Rex's pane la
 
 ### Measured tradeoffs
 
-Measured on an Apple M3 Pro (macOS 27.2) using `/usr/bin/footprint` across each full process tree on the same local web app:
+Measured on an Apple M3 Pro (macOS 27.2) using `/usr/bin/footprint` across each full process tree (see [docs/benchmarks.md](docs/benchmarks.md) for the full 1/5/10/20-pane static, mixed-workload, and Chrome comparison):
 
-| Setup | Processes | Physical footprint | Steady idle CPU |
+| Setup | Processes | Physical footprint | Steady CPU |
 | --- | ---: | ---: | ---: |
-| `rexweb` (WebKit, 1 pane) | 5 | 131.6 MB | 6.5% (host 5.3%) |
-| `rexchrome --engine webkit` (1 pane, CEF unloaded) | 2 host + WebKit XPC | 44.7 MB host + WebKit XPC | — |
-| `rexchrome --engine chromium` (CEF 158, 1 visible pane) | 7 | 232.8 MB | 5.5% (host 2.6%, CEF helpers 0.6%) |
-| `rexchrome --engine chromium` (CEF 158, 2 panes, shared runtime) | 8 | 348.0 MB (+33.5 MB) | — |
+| `rexweb` (WebKit, 1 visible pane) | 5 | 131.6 MB | 6.5% (host 5.3%) |
+| `rexchrome --engine webkit` (1 / 10 static panes, CEF unloaded) | 5 / 14 | 76.1 MB / 241.2 MB | 3.2% / 3.8% |
+| `rexchrome --engine chromium` (1 visible pane, steady idle) | 7 | 230.0 MB | **2.7%** (host 1.6%, helpers 0.2%) |
+| `rexchrome --engine chromium` (10 mixed active panes, `keep-alive` → `--policy throttle`) | 17 | 889.1 MB → **618.5 MB** | 30.8% → **4.6%** |
+| Google Chrome (`--headless=new`, 10 mixed active tabs) | 19 | 560.3 MB | 5.9% |
 
 `RexWeb.app` is ~500 KB on disk versus ~280 MB for the bundled CEF framework. When you only open `--engine webkit` panes in `rexchrome`, `Chromium Embedded Framework.framework` is not `dlopen`'d and zero Chromium helper processes launch. `rexchrome` listens on port `18803` (`~/.rexchrome`) so it coexists cleanly with `rexweb` (`18802`, `~/.rexweb`).
 
@@ -35,18 +36,28 @@ Measured on an Apple M3 Pro (macOS 27.2) using `/usr/bin/footprint` across each 
 ## Build, test, install
 
 ```sh
-# Download and SHA-1 verify the pinned CEF 158.0.7 arm64 minimal SDK (~134 MB)
-make fetch-cef
-
-# Run deterministic Rex layout geometry unit tests
-make test
-
-# Build RexChrome.app (Swift host + Obj-C++ CEF bridge + 5 sandboxed helper bundles)
-make build
-
-# Optional: install into ~/Applications/RexChrome.app and ~/.local/bin/rexchrome
-make install
+# One-command idempotent build, unit tests, and install into ~/Applications & ~/.local/bin
+./install.sh
 ```
+
+Or run steps individually:
+
+```sh
+make fetch-cef   # Download and SHA-1 verify the pinned CEF 158.0.7 arm64 minimal SDK (~134 MB)
+make test        # Run deterministic Rex layout geometry unit tests (30 checks)
+make build       # Build RexChrome.app (Swift host + Obj-C++ CEF bridge + 5 sandboxed helper bundles)
+make install     # Install ~/Applications/RexChrome.app, ~/.local/bin/rexchrome, ~/.config/rex/rexchrome/init.lua
+```
+
+To run the full isolated end-to-end integration test suite (does not disturb an active `RexChrome.app` session):
+
+```sh
+./Tests/Integration/run_e2e.sh
+```
+
+Release & maintenance helpers:
+- `./scripts/update-cef.sh` (`--apply` to bump the pinned CEF version & SHA-1 from Spotify's CEF CDN)
+- `./scripts/package-release.sh` (builds `dist/rexchrome-<version>-macos-arm64.tar.gz` + `.sha256`; supports optional `CODESIGN_IDENTITY` and `NOTARY_PROFILE` env vars for Developer ID signing & notarization)
 
 An optional Rex Lua plugin is provided at [lua/init.lua](lua/init.lua) (`ctrl+shift+cmd+b` by default so it does not collide with `rexweb`'s `shift+cmd+b`); `make install` does not edit `~/.config/rex/init.lua`.
 
@@ -55,10 +66,11 @@ An optional Rex Lua plugin is provided at [lua/init.lua](lua/init.lua) (`ctrl+sh
 ```sh
 ./bin/rexchrome doctor
 
-# Open a Chromium pane (default), WebKit pane, or an isolated named profile
+# Open a Chromium pane (default), WebKit pane, isolated profile, or throttled background pane
 id=$(rexchrome open http://localhost:3000/)
 wk=$(rexchrome open --engine webkit --split=below http://localhost:3000/)
 p2=$(rexchrome open --profile tenant-b http://localhost:3000/)
+bg=$(rexchrome open --tab --focus=false --policy throttle http://localhost:3000/)
 ```
 
 Drive a pane from a shell or agent (Chromium panes support all commands on-screen and off-screen):
@@ -72,6 +84,10 @@ rexchrome eval -b "$id" "document.title"
 rexchrome screenshot -b "$id" /tmp/pane.png
 rexchrome console -b "$id" --errors
 rexchrome network -b "$id" --errors
+rexchrome devtools -b "$id"            # or --close
+rexchrome policy -b "$id" throttle     # keep-alive | throttle | suspend
+rexchrome suspend -b "$id"             # unload to about:blank, preserving URL
+rexchrome resume -b "$id"              # reload saved URL
 rexchrome cdp -b "$id"
 rexchrome skill
 rexchrome close -b "$id"
@@ -111,11 +127,13 @@ await browser.close(); // detaches without closing the Rex pane
 ## Docs and benchmarks
 
 - [AGENTS.md](AGENTS.md) — coding-agent CLI guide (also printed by `rexchrome skill`)
+- [docs/benchmarks.md](docs/benchmarks.md) — multi-pane scaling (`1/5/10/20`), mixed workloads, lifecycle policy savings, and Chrome comparison
 - [docs/architecture.md](docs/architecture.md) — module boundaries (`PaneSurface`, `BrowserBackend`, lazy CEF pump, deterministic target mapping)
 - [docs/baseline-audit.md](docs/baseline-audit.md) — upstream `rexweb` audit and WebKit baseline
 - [docs/phase-1-2-poc-report.md](docs/phase-1-2-poc-report.md) — Phase 1–2 PoC verification and initial benchmarks
-- [Benchmarks/Scripts/measure_tree.py](Benchmarks/Scripts/measure_tree.py) — macOS `footprint` and CPU-time delta measurement script
+- [Benchmarks/Scripts/run_suite.py](Benchmarks/Scripts/run_suite.py) and [Benchmarks/Scripts/measure_tree.py](Benchmarks/Scripts/measure_tree.py) — reproducible benchmark harness
+- [Tests/Integration/run_e2e.sh](Tests/Integration/run_e2e.sh) — repeatable isolated end-to-end verification suite
 
 ## License
 
-MIT. Rex pane geometry and synchronization logic are adapted from [acoyfellow/rexweb](https://github.com/acoyfellow/rexweb) (MIT).
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for `acoyfellow/rexweb` (MIT) and CEF/Chromium (BSD-3) notices.

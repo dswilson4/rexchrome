@@ -17,6 +17,7 @@ protocol PaneSurface: AnyObject {
   var window: NSWindow { get }
   var sync: PaneSyncState { get }
   func onFrameApplied()
+  func onVisibilityChanged(visible: Bool)
 }
 
 protocol TrackerHost: AnyObject {

@@ -13,7 +13,7 @@
 static NSWindow* g_window = nil;
 static NSView* g_container = nil;
 static int64_t g_browser_handle = 0;
-static std::string g_initial_url = "http://127.0.0.1:4310/";
+static std::string g_initial_url = "about:blank";
 static int g_auto_exit_seconds = 0;
 static bool g_cdp_checked = false;
 
@@ -131,10 +131,16 @@ int main(int argc, char* argv[]) {
       std::string arg(argv[i]);
       if (arg.rfind("--url=", 0) == 0) {
         g_initial_url = arg.substr(6);
+      } else if (arg == "--url" && i + 1 < argc) {
+        g_initial_url = argv[++i];
       } else if (arg.rfind("--auto-exit=", 0) == 0) {
         g_auto_exit_seconds = std::atoi(arg.substr(12).c_str());
+      } else if (arg == "--auto-exit" && i + 1 < argc) {
+        g_auto_exit_seconds = std::atoi(argv[++i]);
       } else if (arg.rfind("--cdp-port=", 0) == 0) {
         cdp_port = std::atoi(arg.substr(11).c_str());
+      } else if (arg == "--cdp-port" && i + 1 < argc) {
+        cdp_port = std::atoi(argv[++i]);
       }
     }
 

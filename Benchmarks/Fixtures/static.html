@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Static Document Benchmark</title>
+<style>
+  :root { color-scheme: dark; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+  body { margin: 0; background: #0f1117; color: #e6edf3; line-height: 1.6; }
+  header { padding: 24px 32px; border-bottom: 1px solid #21262d; display: flex; justify-content: space-between; align-items: center; }
+  main { max-width: 900px; margin: 24px auto; padding: 0 24px 48px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 20px 0; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 16px; }
+  pre { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 13px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <strong>RexChrome Benchmark · Static Document</strong>
+  <span id="pane-tag">ready</span>
+</header>
+<main>
+  <h1>Architecture Notes</h1>
+  <p>Static documentation fixture representing reference docs, API manuals, and rendered markdown previews held open across panes.</p>
+  <div class="grid">
+    <div class="card"><h3>Sandbox</h3><p>Chromium process isolation with dedicated renderer, GPU, network, and storage helper bundles.</p></div>
+    <div class="card"><h3>In-Process CDP</h3><p>Executes Runtime, Input, Page, and Network methods directly via CEF without opening a TCP port.</p></div>
+    <div class="card"><h3>Lazy Startup</h3><p>WebKit-only sessions skip framework loading and spawn zero Chromium helpers.</p></div>
+  </div>
+  <pre><code>rexchrome open --engine chromium http://127.0.0.1:3000/
+rexchrome snapshot -b "$id"
+rexchrome console -b "$id" --errors
+rexchrome network -b "$id" --errors</code></pre>
+  <section id="prose"></section>
+</main>
+<script>
+  const p = new URLSearchParams(location.search);
+  if (p.get('pane')) document.getElementById('pane-tag').textContent = 'pane-' + p.get('pane');
+  const sec = document.getElementById('prose');
+  for (let i = 1; i <= 24; i++) {
+    const h = document.createElement('h3');
+    h.textContent = 'Section ' + i + ' — Static Layout & Typography';
+    const para = document.createElement('p');
+    para.textContent = 'Paragraph ' + i + ': Deterministic static DOM content with styled headings, inline code, and cards to establish realistic baseline layout tree and paint memory per pane.';
+    sec.appendChild(h);
+    sec.appendChild(para);
+  }
+</script>
+</body>
+</html>

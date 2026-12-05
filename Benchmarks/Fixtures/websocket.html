@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WebSocket Stream Benchmark</title>
+<style>
+  :root { color-scheme: dark; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  body { margin: 0; background: #0d1117; color: #e6edf3; padding: 16px; font-size: 12px; }
+  .bar { display: flex; justify-content: space-between; margin-bottom: 10px; }
+  #feed { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 10px; height: 280px; overflow: hidden; }
+  .line { padding: 2px 0; border-bottom: 1px solid #21262d; }
+</style>
+</head>
+<body>
+<div class="bar">
+  <strong>Live WebSocket Feed</strong>
+  <span id="status">connecting...</span>
+</div>
+<div id="feed"></div>
+<script>
+  const params = new URLSearchParams(location.search);
+  const wsPort = params.get('ws_port') || location.port;
+  const statusEl = document.getElementById('status');
+  const feedEl = document.getElementById('feed');
+  window.__wsMessages = 0;
+  const lines = [];
+  function connect() {
+    const ws = new WebSocket(`ws://127.0.0.1:${wsPort}/stream`);
+    ws.onopen = () => { statusEl.textContent = 'connected (0 msgs)'; };
+    ws.onmessage = (ev) => {
+      window.__wsMessages++;
+      statusEl.textContent = `connected (${window.__wsMessages} msgs)`;
+      lines.unshift(ev.data);
+      if (lines.length > 25) lines.pop();
+      feedEl.innerHTML = lines.map(l => `<div class="line">${l}</div>`).join('');
+    };
+    ws.onclose = () => { statusEl.textContent = 'closed'; };
+  }
+  connect();
+</script>
+</body>
+</html>

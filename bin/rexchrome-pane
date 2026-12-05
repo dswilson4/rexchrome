@@ -3,20 +3,22 @@
 set -u
 PATH="$PATH:/usr/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
 url="${1:-}"
-cfg="$HOME/.rexchrome/config.json"
+state_dir="${REXCHROME_DIR:-$HOME/.rexchrome}"
+cfg="$state_dir/config.json"
 port="${REXCHROME_PORT:-$(jq -r '.port // 18803' "$cfg" 2>/dev/null || echo 18803)}"
 id="${REX_BLOCK:?rexchrome-pane must run inside a Rex pane}"
 session="${REX_SESSION:?rexchrome-pane must run inside a Rex pane}"
 focus="${REXCHROME_FOCUS:-false}"
 engine="${REXCHROME_ENGINE:-chromium}"
 profile="${REXCHROME_PROFILE:-default}"
+policy="${REXCHROME_POLICY:-}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 command -v jq >/dev/null 2>&1 || { printf '  rexchrome needs jq. Install it with: brew install jq\n'; sleep 3600; exit 1; }
 
 post() {
   curl -s -m "${3:-3}" -X POST "http://127.0.0.1:$port$1" -H 'content-type: application/json' \
-    -H "x-rexchrome-token: $(cat "$HOME/.rexchrome/token" 2>/dev/null)" -d "$2"
+    -H "x-rexchrome-token: $(cat "$state_dir/token" 2>/dev/null)" -d "$2"
 }
 
 shown=""
@@ -42,7 +44,11 @@ ensure_app() {
   local app; app="$(app_path)"
   [ -n "$app" ] || return 2
   show "rexchrome · starting RexChrome (CEF)…"
-  open -g "$app"
+  if [ -n "${REXCHROME_DIR:-}" ]; then
+    REXCHROME_DIR="$state_dir" REXCHROME_PORT="$port" "$app/Contents/MacOS/RexChrome" >/dev/null 2>&1 &
+  else
+    open -g "$app"
+  fi
   for _ in $(seq 1 80); do post /health '{}' 1 >/dev/null && return 0; sleep 0.1; done
   show "rexchrome · RexChrome didn't start. Run: rexchrome doctor"
   return 1
@@ -50,8 +56,8 @@ ensure_app() {
 
 register() {
   local out
-  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --arg e "$engine" --arg p "$profile" --argjson f "$focus" \
-    '{id:$id, session:$s, url:$u, engine:$e, profile:$p, focus:$f}')")"
+  out="$(post /register "$(jq -nc --arg id "$id" --arg s "$session" --arg u "$url" --arg e "$engine" --arg p "$profile" --arg pol "$policy" --argjson f "$focus" \
+    '{id:$id, session:$s, url:$u, engine:$e, profile:$p, focus:$f} + (if $pol != "" then {policy:$pol} else {} end)')")"
   if jq -e '.id' >/dev/null 2>&1 <<<"$out"; then
     show "rexchrome ($engine) · ${url:-blank}"
   else

@@ -99,6 +99,12 @@ final class ChromiumRuntime {
       let path = pathPtr.map { String(cString: $0) } ?? ""
       log("handle=\(handle) download \(complete ? "completed" : "started"): \(path)")
     }
+    cbs.on_permission = { handle, originPtr, permPtr, decisionPtr, _ in
+      let origin = originPtr.map { String(cString: $0) } ?? ""
+      let perm = permPtr.map { String(cString: $0) } ?? ""
+      let decision = decisionPtr.map { String(cString: $0) } ?? ""
+      log("handle=\(handle) permission \(perm) for \(origin): \(decision)")
+    }
     cbs.on_cdp_event = { handle, methodPtr, paramsPtr, _ in
       guard let b = ChromiumRuntime.shared.backendsByHandle[handle], let methodPtr else { return }
       let method = String(cString: methodPtr)
@@ -124,6 +130,7 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
   var canGoForward = false
   var lastError: String?
   let supportsOffscreenInput = true
+  var hasDevTools: Bool { cefHandle > 0 && cef_bridge_has_devtools(cefHandle) != 0 }
 
   private var consoleBuffer: [[String: Any]] = []
   private var networkBuffer: [[String: Any]] = []
@@ -306,6 +313,18 @@ final class ChromiumBackend: BrowserBackend, CDPBackendCapability, TelemetryBack
   func zoomOut() { cef_bridge_set_zoom_level(cefHandle, max(-5.0, cef_bridge_get_zoom_level(cefHandle) - 0.5)) }
   func zoomReset() { cef_bridge_set_zoom_level(cefHandle, 0.0) }
   func openDevTools() { cef_bridge_show_devtools(cefHandle) }
+  func closeDevTools() { cef_bridge_close_devtools(cefHandle) }
+  func notifyScreenChanged() {
+    if cefHandle > 0 { cef_bridge_notify_screen_changed(cefHandle) }
+  }
+  func setLifecycleFrozen(_ frozen: Bool) {
+    guard cefHandle > 0 else { return }
+    sendCDP(method: "Page.setWebLifecycleState", params: ["state": frozen ? "frozen" : "active"]) { ok, err in
+      if !ok {
+        log("handle=\(self.cefHandle) Page.setWebLifecycleState(\(frozen ? "frozen" : "active")) failed: \(err["message"] ?? "unknown")")
+      }
+    }
+  }
 
   func close() {
     if cefHandle > 0 {

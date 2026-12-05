@@ -7,11 +7,18 @@ struct Config {
   var port = 18803
   var cdpPort = 0  // Opt-in only; bound strictly to 127.0.0.1 when > 0
   var defaultEngine = "chromium"  // "chromium" or "webkit"
+  var defaultPolicy = "keep-alive"  // "keep-alive", "throttle", or "suspend"
+  var suspendAfterSeconds: Double = 60.0
   var searchURL = "https://www.google.com/search?q=%s"
   var rexBin = ""
   var configError: String?
 
-  static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexchrome")
+  static let dir: URL = {
+    if let custom = ProcessInfo.processInfo.environment["REXCHROME_DIR"], !custom.isEmpty {
+      return URL(fileURLWithPath: custom)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".rexchrome")
+  }()
   static let profileDir = dir.appendingPathComponent("profile")
 
   static func findRex() -> String {
@@ -41,6 +48,12 @@ struct Config {
         if let e = o["default_engine"] as? String, ["chromium", "webkit"].contains(e.lowercased()) {
           c.defaultEngine = e.lowercased()
         }
+        if let pol = o["default_policy"] as? String, ["keep-alive", "throttle", "suspend"].contains(pol.lowercased()) {
+          c.defaultPolicy = pol.lowercased()
+        }
+        if let sa = o["suspend_after"] as? NSNumber, sa.doubleValue >= 5 {
+          c.suspendAfterSeconds = sa.doubleValue
+        }
         if let b = o["rex_bin"] as? String { c.rexBin = b }
         if let u = o["search_url"] as? String {
           if u.contains("%s") { c.searchURL = u } else { c.configError = "search_url needs %s where the query goes" }
@@ -57,6 +70,9 @@ struct Config {
     }
     if let eng = env["REXCHROME_ENGINE"]?.lowercased(), ["chromium", "webkit"].contains(eng) {
       c.defaultEngine = eng
+    }
+    if let pol = env["REXCHROME_POLICY"]?.lowercased(), ["keep-alive", "throttle", "suspend"].contains(pol) {
+      c.defaultPolicy = pol
     }
     return c
   }

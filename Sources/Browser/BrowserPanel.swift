@@ -24,15 +24,21 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
   var focusURLWhenShown = false
   var closed = false
 
+  var policy: PanePolicy
+  var suspendedURL: String?
+  var isFrozen = false
+  private var suspendWork: DispatchWorkItem?
+
   var onOpenURLInNewPane: ((String) -> Void)?
   var onClosed: (() -> Void)?
 
   static let barHeight: CGFloat = 30
 
-  init(id: String, session: String, backend: BrowserBackend, initialURL: String) {
+  init(id: String, session: String, backend: BrowserBackend, initialURL: String, policy: PanePolicy = .keepAlive) {
     self.id = id
     self.session = session
     self.backend = backend
+    self.policy = policy
     let overlay = OverlayWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
                                 styleMask: [.borderless], backing: .buffered, defer: false)
     self.window = overlay
@@ -95,6 +101,13 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
     NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
       self?.layout()
     }
+    NotificationCenter.default.addObserver(forName: NSWindow.didChangeBackingPropertiesNotification, object: window, queue: .main) { [weak self] _ in
+      self?.backend.notifyScreenChanged()
+      self?.layout()
+    }
+    NotificationCenter.default.addObserver(forName: NSWindow.didChangeScreenNotification, object: window, queue: .main) { [weak self] _ in
+      self?.backend.notifyScreenChanged()
+    }
     NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
       guard let self else { return }
       self.lastActive = Date()
@@ -109,6 +122,89 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
 
   func onFrameApplied() {
     layout()
+  }
+
+  func onVisibilityChanged(visible: Bool) {
+    if visible {
+      suspendWork?.cancel()
+      suspendWork = nil
+      if suspendedURL != nil {
+        resumeIfSuspended()
+      }
+      if isFrozen {
+        setFrozen(false)
+      }
+    } else {
+      switch policy {
+      case .keepAlive:
+        break
+      case .throttle:
+        setFrozen(true)
+      case .suspend:
+        suspendWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+          guard let self, !self.closed, !self.sync.visible, self.policy == .suspend else { return }
+          self.suspendNow()
+        }
+        suspendWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + config.suspendAfterSeconds, execute: work)
+      }
+    }
+  }
+
+  func setPolicy(_ newPolicy: PanePolicy) {
+    policy = newPolicy
+    suspendWork?.cancel()
+    suspendWork = nil
+    switch newPolicy {
+    case .keepAlive:
+      if suspendedURL != nil { resumeIfSuspended() }
+      if isFrozen { setFrozen(false) }
+    case .throttle:
+      if suspendedURL != nil { resumeIfSuspended() }
+      setFrozen(!sync.visible)
+    case .suspend:
+      if isFrozen { setFrozen(false) }
+      if !sync.visible {
+        onVisibilityChanged(visible: false)
+      }
+    }
+  }
+
+  func setFrozen(_ frozen: Bool) {
+    guard isFrozen != frozen else { return }
+    isFrozen = frozen
+    backend.setLifecycleFrozen(frozen)
+  }
+
+  @discardableResult
+  func suspendNow() -> Bool {
+    guard suspendedURL == nil else { return false }
+    let cur = backend.currentURL
+    guard !cur.isEmpty, cur != "about:blank" else { return false }
+    suspendWork?.cancel()
+    suspendWork = nil
+    if isFrozen { setFrozen(false) }
+    suspendedURL = cur
+    if let blank = URL(string: "about:blank") {
+      backend.load(blank)
+    }
+    log("pane \(id.suffix(6)) suspended (\(cur))")
+    return true
+  }
+
+  @discardableResult
+  func resumeIfSuspended(_ done: ((String?) -> Void)? = nil) -> Bool {
+    suspendWork?.cancel()
+    suspendWork = nil
+    guard let saved = suspendedURL else {
+      done?(nil)
+      return false
+    }
+    suspendedURL = nil
+    log("pane \(id.suffix(6)) resuming (\(saved))")
+    load(saved, done: done)
+    return true
   }
 
   func layout() {
@@ -149,7 +245,12 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
       "session": session,
       "engine": backend.engine.apiName,
       "profile": backend.profile,
-      "url": backend.currentURL,
+      "policy": policy.rawValue,
+      "suspended": suspendedURL != nil,
+      "suspended_url": orNull(suspendedURL),
+      "throttled": isFrozen,
+      "has_devtools": backend.hasDevTools,
+      "url": suspendedURL ?? backend.currentURL,
       "title": backend.currentTitle,
       "loading": backend.isLoading,
       "visible": sync.visible,
@@ -172,6 +273,10 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
 
   func load(_ raw: String, done: ((String?) -> Void)? = nil) {
     guard let url = BrowserPanel.normalize(raw) else { done?("bad url"); return }
+    suspendWork?.cancel()
+    suspendWork = nil
+    suspendedURL = nil
+    if isFrozen { setFrozen(false) }
     if let done { loadWaiters.append(done) }
     backend.load(url)
   }
@@ -208,6 +313,8 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
   func close() {
     if closed { return }
     closed = true
+    suspendWork?.cancel()
+    suspendWork = nil
     finishWaiters("closed")
     window.orderOut(nil)
     backend.close()
@@ -225,6 +332,9 @@ final class BrowserPanel: NSObject, PaneSurface, BrowserBackendDelegate, NSTextF
   func backendDidFinishLoad(_ backend: BrowserBackend) {
     finishWaiters(nil)
     updateChrome()
+    if !sync.visible && suspendedURL == nil {
+      onVisibilityChanged(visible: false)
+    }
   }
 
   func backendDidFailLoad(_ backend: BrowserBackend, error: String) {

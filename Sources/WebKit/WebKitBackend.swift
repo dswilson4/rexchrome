@@ -17,6 +17,7 @@ final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUID
   var canGoForward: Bool { web.canGoForward }
   var lastError: String?
   let supportsOffscreenInput = false
+  var hasDevTools: Bool { false }
 
   private var popups: [WebKitPopup] = []
   private var observersRegistered = false
@@ -90,6 +91,9 @@ final class WebKitBackend: NSObject, BrowserBackend, WKNavigationDelegate, WKUID
     // WebKit exposes Safari Web Inspector via context menu (isInspectable = true).
     log("webkit pane: right-click and choose Inspect Element (Safari Web Inspector)")
   }
+  func closeDevTools() {}
+  func notifyScreenChanged() {}
+  func setLifecycleFrozen(_ frozen: Bool) {}
 
   func evalExpression(_ expression: String, _ done: @escaping (Any?, String?) -> Void) {
     web.callAsyncJavaScript("return await (\(expression));", arguments: [:], in: nil, in: .page) { r in

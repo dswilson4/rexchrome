@@ -90,12 +90,15 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       case "=", "+": p.backend.zoomIn(); return true
       case "-": p.backend.zoomOut(); return true
       case "0": p.backend.zoomReset(); return true
-      case "w": Rex.async(["block", "close", p.id]); return true
+      case "w": Rex.async(["block", "close", "-s", p.session, p.id]); return true
       default: break
       }
     }
     if m == [.command, .shift], c == "r" { p.backend.reload(ignoreCache: true); return true }
-    if m == [.command, .option], c == "i" { p.backend.openDevTools(); return true }
+    if m == [.command, .option], c == "i" {
+      if p.backend.hasDevTools { p.backend.closeDevTools() } else { p.backend.openDevTools() }
+      return true
+    }
     if m == [.command, .shift], c == "b" { openPane(beside: p.id, session: p.session, url: "", engine: p.backend.engine, profile: p.backend.profile); return true }
     if m == [.control, .option] || m == [.control, .option, .function] || m == [.control, .option, .numericPad, .function] {
       let dir: String? = [123: "left", 124: "right", 125: "down", 126: "up"][Int(e.keyCode)]
@@ -177,10 +180,12 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
         "pid": ProcessInfo.processInfo.processIdentifier,
         "panels": panels.count,
         "default_engine": config.defaultEngine,
+        "default_policy": config.defaultPolicy,
+        "suspend_after": config.suspendAfterSeconds,
         "engines": ["chromium", "webkit"],
         "cef_initialized": ChromiumRuntime.shared.isInitialized,
         "cef_version": String(cString: cef_bridge_version_string()),
-        "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0",
+        "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0",
         "port": config.port,
         "cdp_port": config.cdpPort,
         "rex_bin": config.rexBin,
@@ -200,10 +205,11 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       let url = input["url"] as? String ?? ""
       let engine = BrowserEngine.parse(input["engine"] as? String)
       let profile = (input["profile"] as? String) ?? "default"
+      let policy = PanePolicy.parse(input["policy"] as? String)
       guard let backend = makeBackend(engine: engine, profile: profile, initialURL: url) else {
         return fail("failed to initialize \(engine.rawValue) backend")
       }
-      let p = BrowserPanel(id: id, session: session, backend: backend, initialURL: url)
+      let p = BrowserPanel(id: id, session: session, backend: backend, initialURL: url, policy: policy)
       p.onOpenURLInNewPane = { [weak self, weak p] newURL in
         guard let self, let p else { return }
         self.openPane(beside: p.id, session: p.session, url: newURL, engine: p.backend.engine, profile: p.backend.profile)
@@ -214,7 +220,7 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       panels[id] = p
       tracker.bumpActivity(seconds: 2.0)
       tracker.refresh(session)
-      log("pane \(id.suffix(6)) registered (engine=\(engine.rawValue), profile=\(backend.profile), url=\(url.isEmpty ? "blank" : url))")
+      log("pane \(id.suffix(6)) registered (engine=\(engine.rawValue), profile=\(backend.profile), policy=\(policy.rawValue), url=\(url.isEmpty ? "blank" : url))")
       if input["focus"] as? Bool == true {
         p.focusURLWhenShown = url.isEmpty
         self.focus(p)
@@ -234,6 +240,15 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       return fail(panels.isEmpty ? "no browser panes; open one with `rexchrome open URL`" : "no single pane matches \(input["id"] ?? "")")
     }
     if route != "/info" { p.lastActive = Date() }
+
+    if ["/eval", "/snapshot", "/click", "/type", "/press", "/shot", "/wait"].contains(route) {
+      if let saved = p.suspendedURL {
+        return fail("pane \(p.id) is suspended (\(saved)); run `rexchrome resume -b \(p.id)` or navigate first")
+      }
+      if p.isFrozen {
+        p.setFrozen(false)
+      }
+    }
 
     if ["/click", "/type", "/press"].contains(route), !p.backend.supportsOffscreenInput, !p.sync.visible {
       func retry(_ left: Int) {
@@ -285,8 +300,31 @@ final class App: NSObject, NSApplicationDelegate, TrackerHost {
       ok(p.info())
 
     case "/devtools":
-      p.backend.openDevTools()
-      ok(["ok": true, "id": p.id, "engine": p.backend.engine.apiName])
+      if input["close"] as? Bool == true {
+        p.backend.closeDevTools()
+      } else {
+        p.backend.openDevTools()
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        ok(["ok": true, "id": p.id, "engine": p.backend.engine.apiName, "has_devtools": p.backend.hasDevTools])
+      }
+
+    case "/policy":
+      guard let raw = input["policy"] as? String,
+            let parsed = PanePolicy(rawValue: raw.lowercased()) else {
+        return fail("policy must be keep-alive, throttle, or suspend")
+      }
+      p.setPolicy(parsed)
+      ok(p.info())
+
+    case "/suspend":
+      _ = p.suspendNow()
+      ok(p.info())
+
+    case "/resume":
+      p.resumeIfSuspended { err in
+        err == nil ? ok(p.info()) : reply(502, ["error": err!, "url": p.backend.currentURL])
+      }
 
     case "/console":
       guard let tel = p.backend as? TelemetryBackendCapability else {

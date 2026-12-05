@@ -2,7 +2,8 @@
 # rexchrome: native Chromium (CEF Alloy) browser panes for Rex.
 set -eo pipefail
 
-cfg="$HOME/.rexchrome/config.json"
+state_dir="${REXCHROME_DIR:-$HOME/.rexchrome}"
+cfg="$state_dir/config.json"
 port="${REXCHROME_PORT:-$(jq -r '.port // 18803' "$cfg" 2>/dev/null || echo 18803)}"
 self="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
 
@@ -14,11 +15,14 @@ Usage:
   rexchrome [command] [flags]
 
 Panes:
-  open        Open a browser pane (--engine chromium|webkit, --profile NAME, --cdp-port PORT)
+  open        Open a browser pane (--engine chromium|webkit, --profile NAME, --policy keep-alive|throttle|suspend)
   ls, list    List open panes
   focus       Give a pane keyboard focus
   close       Close a pane
-  devtools    Open DevTools for a pane
+  devtools    Open or close (--close) DevTools for a pane
+  policy      Set background lifecycle policy (keep-alive|throttle|suspend)
+  suspend     Unload a pane to about:blank (remembering its URL)
+  resume      Reload a suspended pane's saved URL
 
 Browse:
   nav         Go to a URL and wait for it to load
@@ -46,7 +50,7 @@ EOF
 }
 
 die() { echo "Error: $*" >&2; exit 1; }
-token() { cat "$HOME/.rexchrome/token" 2>/dev/null || true; }
+token() { cat "$state_dir/token" 2>/dev/null || true; }
 
 raw() {
   curl -s -m "${3:-2}" -X POST "http://127.0.0.1:$port$1" -H 'content-type: application/json' \
@@ -71,7 +75,10 @@ ensure_app() {
   raw /health >/dev/null 2>&1 && return 0
   local app; app="$(app_path)"
   [ -n "$app" ] || die "RexChrome.app not found. Run make build."
-  if [ -n "${REXCHROME_CDP_PORT:-}" ]; then
+  if [ -n "${REXCHROME_DIR:-}" ]; then
+    REXCHROME_DIR="$state_dir" REXCHROME_PORT="$port" REXCHROME_CDP_PORT="${REXCHROME_CDP_PORT:-}" \
+      "$app/Contents/MacOS/RexChrome" >/dev/null 2>&1 &
+  elif [ -n "${REXCHROME_CDP_PORT:-}" ]; then
     open -g --env "REXCHROME_CDP_PORT=$REXCHROME_CDP_PORT" "$app"
   else
     open -g "$app"
@@ -106,7 +113,7 @@ parse() {
 
 target() { jq -nc --arg id "$block" '{id:$id}'; }
 need() { [ "$1" -ge 2 ] || die "flag needs an argument: $2"; }
-pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [\(if .engine == "webkit" then "wk" else "cef" end)\(if (.profile // "default") != "default" then ":" + .profile else "" end)]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
+pane_line() { jq -r '"\(.id | .[-6:])  \(if .visible then "●" else "○" end)  [\(if .engine == "webkit" then "wk" else "cef" end)\(if (.profile // "default") != "default" then ":" + .profile else "" end)\(if .suspended then ":suspended" elif .throttled then ":throttled" else "" end)]  \((.title // "") | .[0:44])  \(.url | if length > 80 then .[0:79] + "…" else . end)"'; }
 print_info() { if [ "$json" = 1 ]; then jq .; else pane_line; fi; }
 
 cmd="${1:-help}"; shift || true
@@ -152,7 +159,7 @@ case "$cmd" in
     ;;
 
   open|new)
-    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1 engine="${REXCHROME_ENGINE:-chromium}" profile="${REXCHROME_PROFILE:-default}"
+    url="" split="right" ratio="" anchor="${REX_BLOCK:-}" session="${REX_SESSION:-}" tab=0 focus=true wait=1 engine="${REXCHROME_ENGINE:-chromium}" profile="${REXCHROME_PROFILE:-default}" policy="${REXCHROME_POLICY:-}"
     while [ $# -gt 0 ]; do
       case "$1" in
         --split) need $# "$1"; split="$2"; shift 2 ;;
@@ -163,6 +170,8 @@ case "$cmd" in
         --engine=*) engine="${1#*=}"; shift ;;
         --profile) need $# "$1"; profile="$2"; shift 2 ;;
         --profile=*) profile="${1#*=}"; shift ;;
+        --policy) need $# "$1"; policy="$2"; shift 2 ;;
+        --policy=*) policy="${1#*=}"; shift ;;
         -b|--block) need $# "$1"; anchor="$2"; shift 2 ;;
         -s|--session) need $# "$1"; session="$2"; shift 2 ;;
         --tab) tab=1; shift ;;
@@ -179,6 +188,7 @@ case "$cmd" in
       esac
     done
     case "$engine" in chromium|webkit) ;; *) die "invalid --engine \"$engine\": use chromium or webkit" ;; esac
+    case "$policy" in ""|keep-alive|throttle|suspend) ;; *) die "invalid --policy \"$policy\": use keep-alive, throttle, or suspend" ;; esac
     command -v rex >/dev/null 2>&1 || die "rex command isn't on PATH."
     ensure_app
     pb="$(pane_bin)"
@@ -186,12 +196,12 @@ case "$cmd" in
     opts=(--shell=none --label "$engine" --json --focus="$focus")
     [ -n "$session" ] && opts+=(-s "$session")
     if [ "$tab" = 1 ]; then
-      res="$(rex run "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+      res="$(rex run "${opts[@]}" -- env REXCHROME_DIR="${REXCHROME_DIR:-}" REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_POLICY="$policy" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
     else
       opts+=(--split="$split")
       [ -n "$ratio" ] && opts+=(--ratio "$ratio")
       [ -n "$anchor" ] && opts+=(-b "$anchor")
-      res="$(rex split "${opts[@]}" -- env REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
+      res="$(rex split "${opts[@]}" -- env REXCHROME_DIR="${REXCHROME_DIR:-}" REXCHROME_FOCUS="$focus" REXCHROME_ENGINE="$engine" REXCHROME_PROFILE="$profile" REXCHROME_POLICY="$policy" REXCHROME_PORT="$port" REXCHROME_APP="$app" "$pb" "$url")"
     fi
     id="$(jq -r '.block_ids[0] // empty' <<<"$res" 2>/dev/null)"
     [ -n "$id" ] || die "Rex didn't open a pane: $res"
@@ -212,11 +222,14 @@ case "$cmd" in
       code="${out##*$'\n'}"; out="${out%$'\n'*}"
       if [ "$code" -ge 400 ] 2>/dev/null || [ "$code" = 000 ]; then err="$(jq -r '.error // "no answer"' <<<"$out" 2>/dev/null)"; fi
     fi
-    for _ in $(seq 1 20); do
-      info="$(raw /info "$target_id")"
-      [ "$(jq -r .visible <<<"$info" 2>/dev/null)" = true ] && break
-      sleep 0.1
-    done
+    info="$(raw /info "$target_id")"
+    if [ "$focus" = true ]; then
+      for _ in $(seq 1 20); do
+        [ "$(jq -r .visible <<<"$info" 2>/dev/null)" = true ] && break
+        sleep 0.1
+        info="$(raw /info "$target_id")"
+      done
+    fi
     if [ "$json" = 1 ]; then jq . <<<"$info"; else echo "$id"; fi
     [ -z "$err" ] || die "the page didn't load: $err"
     ;;
@@ -241,13 +254,38 @@ case "$cmd" in
 
   devtools)
     parse "$@"
-    api /devtools "$(target)" | jq .
+    close_dt=false
+    for a in "${rest[@]}"; do [ "$a" = "--close" ] && close_dt=true; done
+    api /devtools "$(jq -nc --arg id "$block" --argjson c "$close_dt" '{id:$id, close:$c}')" | jq .
+    ;;
+
+  policy)
+    parse "$@"
+    [ ${#rest[@]} -ge 1 ] || die "policy needs keep-alive, throttle, or suspend"
+    api /policy "$(jq -nc --arg id "$block" --arg p "${rest[0]}" '{id:$id, policy:$p}')" | print_info
+    ;;
+
+  suspend)
+    parse "$@"
+    api /suspend "$(target)" | print_info
+    ;;
+
+  resume)
+    parse "$@"
+    api /resume "$(target)" 60 | print_info
     ;;
 
   close)
     parse "$@"
-    id="$(api /info "$(target)" | jq -r .id)"
-    rex block close "$id" >/dev/null 2>&1 || api /close "$(jq -nc --arg id "$id" '{id:$id}')" >/dev/null
+    info="$(api /info "$(target)")"
+    id="$(jq -r .id <<<"$info")"
+    sess="$(jq -r '.session // empty' <<<"$info")"
+    if [ -n "$sess" ]; then
+      rex block close -s "$sess" "$id" >/dev/null 2>&1 || true
+    else
+      rex block close "$id" >/dev/null 2>&1 || true
+    fi
+    api /close "$(jq -nc --arg id "$id" '{id:$id}')" >/dev/null 2>&1 || true
     [ "$json" = 1 ] && jq -nc --arg id "$id" '{closed:$id}' || echo "$id"
     ;;
 

@@ -39,7 +39,7 @@ build-poc: $(CMAKE_DIR)/Makefile
 
 build: build-cef $(APP)
 
-$(APP): $(SWIFT_SOURCES) Sources/RexChrome/Info.plist Sources/Chromium/CEFBridge.h $(CMAKE_DIR)/libcef_bridge.a bin/rexchrome-pane bin/rexchrome AGENTS.md
+$(APP): $(SWIFT_SOURCES) Sources/RexChrome/Info.plist Sources/Chromium/CEFBridge.h $(CMAKE_DIR)/libcef_bridge.a bin/rexchrome-pane bin/rexchrome AGENTS.md THIRD_PARTY_LICENSES.txt
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources $(APP)/Contents/Frameworks
 	swiftc -O -swift-version 5 -target $(ARCH)-apple-macos14 \
 		-import-objc-header Sources/Chromium/CEFBridge.h \
@@ -50,7 +50,7 @@ $(APP): $(SWIFT_SOURCES) Sources/RexChrome/Info.plist Sources/Chromium/CEFBridge
 		-framework Network -framework Security -framework CoreGraphics \
 		-o $(APP)/Contents/MacOS/RexChrome
 	cp Sources/RexChrome/Info.plist $(APP)/Contents/Info.plist
-	cp bin/rexchrome-pane bin/rexchrome AGENTS.md $(APP)/Contents/Resources/
+	cp bin/rexchrome-pane bin/rexchrome AGENTS.md THIRD_PARTY_LICENSES.txt $(APP)/Contents/Resources/
 	chmod +x $(APP)/Contents/Resources/rexchrome-pane $(APP)/Contents/Resources/rexchrome
 	@if [ ! -e "$(APP)/Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" ]; then \
 		mkdir -p "$(APP)/Contents/Frameworks/Chromium Embedded Framework.framework/Versions"; \

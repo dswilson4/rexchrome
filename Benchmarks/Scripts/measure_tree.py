@@ -46,6 +46,38 @@ def find_webkit_pids(app_name="RexWeb", bundle_id="dev.coey.rexweb"):
     return sorted(set(pids))
 
 
+def find_tree_from_root_pid(root_pid, webkit_bundle_id=None):
+    _, ps_out, _ = run(["ps", "-Ao", "pid=,ppid="])
+    children = {}
+    alive = set()
+    for line in ps_out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            p, pp = int(parts[0]), int(parts[1])
+            alive.add(p)
+            children.setdefault(pp, []).append(p)
+    if root_pid not in alive:
+        return []
+    pids = set()
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        if cur in pids:
+            continue
+        pids.add(cur)
+        stack.extend(children.get(cur, []))
+    if webkit_bundle_id:
+        _, wk_out, _ = run(["pgrep", "-f", "com.apple.WebKit\\.(WebContent|GPU|Networking)"])
+        for tok in wk_out.split():
+            if not tok.isdigit():
+                continue
+            pid = int(tok)
+            _, lout, _ = run(["lsof", "-p", str(pid)])
+            if webkit_bundle_id in lout:
+                pids.add(pid)
+    return sorted(pids)
+
+
 def find_app_tree_pids(bundle_substr):
     rc, out, _ = run(["ps", "-Ao", "pid=,args="])
     pids = []
@@ -190,14 +222,18 @@ def system_metadata():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["webkit", "app"], required=True)
+    ap.add_argument("--mode", choices=["webkit", "app", "pid"], required=True)
     ap.add_argument("--match", default="RexChrome.app", help="Bundle substring for --mode app")
+    ap.add_argument("--root-pid", type=int, default=0, help="Root PID for --mode pid")
+    ap.add_argument("--webkit-bundle-id", default="", help="Optional bundle id to include WebKit XPC helpers")
     ap.add_argument("--cpu-window", type=float, default=3.0)
     ap.add_argument("--label", default="")
     args = ap.parse_args()
 
     if args.mode == "webkit":
         pids = find_webkit_pids()
+    elif args.mode == "pid":
+        pids = find_tree_from_root_pid(args.root_pid, args.webkit_bundle_id or None)
     else:
         pids = find_app_tree_pids(args.match)
 
