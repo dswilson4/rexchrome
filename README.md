@@ -116,6 +116,7 @@ rexchrome close -b "$id"
 
 `rexchrome` is harness-agnostic — it works from any shell-capable agent (Claude Code, Codex, Antigravity, Gemini CLI, OpenCode, Pi, Cursor, or plain scripts) with zero custom plugins:
 
+- **Agent skill (recommended):** install [skills/rexchrome/SKILL.md](skills/rexchrome/SKILL.md) via `npx skills add dswilson4/rexchrome` (or copy `skills/rexchrome/` into your agent's skills directory). It covers both web-app testing and rendering custom interactive HTML/JS UIs inside Rex panes.
 - **CLI mode (zero setup):** tell your agent to run `rexchrome skill` (prints [AGENTS.md](AGENTS.md)) or reference `rexchrome` in your global/project instructions. All CLI commands work off-screen via in-process CDP without opening a TCP port.
 - **Playwright or `chrome-devtools` MCP mode (opt-in localhost TCP CDP):** set `"cdp_port": 9229` in `~/.rexchrome/config.json` (or launch with `REXCHROME_CDP_PORT=9229`). Chromium binds strictly to `127.0.0.1:9229`.
 
@@ -172,6 +173,7 @@ Override state location for isolated tests/sessions via `REXCHROME_DIR=/path/to/
 
 ## Docs and benchmarks
 
+- [skills/rexchrome/SKILL.md](skills/rexchrome/SKILL.md) — Agent Skill for Claude Code, Codex, Antigravity, and other harnesses (`npx skills add dswilson4/rexchrome`)
 - [AGENTS.md](AGENTS.md) — coding-agent CLI guide (also printed by `rexchrome skill`)
 - [docs/benchmarks.md](docs/benchmarks.md) — multi-pane scaling (`1/5/10/20`), mixed workloads, lifecycle policy savings, and Chrome comparison
 - [docs/architecture.md](docs/architecture.md) — module boundaries (`PaneSurface`, `BrowserBackend`, lazy CEF pump, deterministic target mapping)
